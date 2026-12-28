@@ -104,10 +104,10 @@ async function sendReports() {
   const mailBtn = $('#mail-btn'); const ms = $('#mail-status');
   const team = $('#mail-team') ? $('#mail-team').value : '';
   const who = team ? `the ${team} team` : 'all teams';
-  if (!confirm(`Send the work-records email for ${who} now?\n\nIf MAIL_TEST_TO is set in .env it goes to you; otherwise it goes to the real manager(s).`)) return;
+  if (!confirm(`Send a TEST of the work-records email for ${who} now?\n\nThis is a test send — it goes only to the Test recipient set under Settings. Use Settings → “Send to everyone now” for a real send.`)) return;
   mailBtn.disabled = true; ms.classList.remove('err'); ms.textContent = 'Sending…';
   try {
-    const r = await apiJson('/api/send-reports', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(team ? { team } : {}) });
+    const r = await apiJson('/api/send-reports', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ test: true }, team ? { team } : {})) });
     const ok = (r.results || []).filter((x) => x.ok).length;
     const fail = (r.results || []).filter((x) => !x.ok);
     ms.textContent = `Sent ${r.sent || 0} email(s)${r.testMode ? ' (TEST mode → your test inbox)' : ''}.` + (fail.length ? ' Skipped: ' + fail.map((x) => x.team + ' (' + x.error + ')').join(', ') : '');

@@ -10,9 +10,11 @@
      (a @justwords.in one and a personal Gmail, and some accounts show up
      as an email string instead of a name) — matching on any known email
      or gid is what makes the data come out right.
-   • "Total tasks" and "Overdue" are counted TILL DATE (over every task
-     passed in). Tracked hours are split into the previous working day,
-     the last 7 days and the last 30 days.
+   • "Total open task" and "Overdue" are counted AS ON the as-of date:
+     only tasks still open then (callers pass tasks whose completed flag
+     already reflects the date), overdue being the past-due open subset.
+     Tracked hours are split into the previous working day, the last 7
+     days and the last 30 days.
    ═══════════════════════════════════════════════════════════ */
 (function (root, factory) {
   const api = factory();
@@ -24,7 +26,9 @@
   const DAY = 86400000;
 
   // Capacity denominators for the utilisation columns (hours).
-  const CAP_DAY = 9, CAP_7 = 44, CAP_30 = 190;
+  // A working day is 8 productive hours; the 7- / 30-day caps are the
+  // business-day rollups used across the dashboard and the manager email.
+  const CAP_DAY = 8, CAP_7 = 45, CAP_30 = 190;
 
   // Teams, in display order. `managerEmail` is who receives that team's
   // scheduled report. Leadership gets the whole-company roll-up.
@@ -48,12 +52,12 @@
 
     // Content — Nikita Gupta
     { ec: 'JW154', name: 'Nikita Gupta', role: 'Sr. Manager - Content', team: 'content', lead: true, emails: ['nikita.gupta@justwords.in'], gids: ['1207745180760115'] },
-    { ec: 'JW113', name: 'Rishabh Sinha', role: 'Sr Content Specialist - BFSI', team: 'content', emails: [], gids: [] },
+    { ec: 'JW113', name: 'Rishabh Sinha', role: 'Sr Content Specialist - BFSI', team: 'content', emails: ['rishabh.sinha@justwords.in'], gids: [] },
     { ec: 'JW185', name: 'Qayoom Shiekh', role: 'Sr. Content Editor', team: 'content', emails: [], gids: [], aliases: ['Abdul Qayyum', 'Qayyum', 'Abdul Qayoom'] },
     { ec: 'JW187', name: 'Shyla Sharma', role: 'Sr. Content Editor', team: 'content', emails: ['shyla.sharma@justwords.in'], gids: ['1208684228075370'] },
-    { ec: 'JW195', name: 'Abhijeet Pratap', role: 'Content Associate', team: 'content', emails: ['omegamind01@gmail.com'], gids: ['1208735902972837'] },
+    { ec: 'JW195', name: 'Abhijeet Pratap', role: 'Content Associate', team: 'content', emails: ['omegamind01@gmail.com', 'abhijeet.pratap@justwords.in'], gids: ['1208735902972837'] },
     { ec: 'JW209', name: 'Ankita Joshi', role: 'Content Editor', team: 'content', emails: ['ankitaajoshi05@gmail.com'], gids: ['1208973297185286'], aliases: ['Ankita Awasthi'] },
-    { ec: 'JW211', name: 'Darshita Daga', role: 'Content Editor', team: 'content', emails: ['darshitadaga29@gmail.com'], gids: ['1209908407501648'] },
+    { ec: 'JW211', name: 'Darshita Daga', role: 'Content Editor', team: 'content', emails: ['darshitadaga29@gmail.com', 'darshita.daga@justwords.in'], gids: ['1209908407501648'] },
     { ec: 'JW214', name: 'Suryansh Gupta', role: 'Content Specialist - BFSI', team: 'content', emails: ['suryanshgofficial@gmail.com', 'suryansh.gupta@justwords.in'], gids: ['1210122722538595', '1210193669380093'] },
     { ec: 'JW216', name: 'Abhinav Pandey', role: 'Project Coordinator - Content & Digital', team: 'content', emails: ['pandeyabhii320@gmail.com', 'abhinav.pandey@justwords.in'], gids: ['1210437047403013', '1210532541497738'] },
     { ec: 'JW222', name: 'Suhani Bishnoi', role: 'Content Editor', team: 'content', emails: ['suhanibishnoi03@gmail.com', 'suhani.bishnoi@justwords.in'], gids: ['1211298962424089', '1211313494065407'], aliases: ['Suhani Bushnoi'] },
@@ -69,7 +73,7 @@
     { ec: 'JW236', name: 'Anjali Singh', role: 'Social Media Executive', team: 'smm', emails: ['anjali.singh@justwords.in'], gids: ['1212864922939458'] },
     { ec: 'JW239', name: 'Rutba Khan', role: 'Social Media Specialist', team: 'smm', emails: ['rutba.khan@justwords.in'], gids: ['1214072507722149'] },
     { ec: 'JW256', name: 'Akhil Kumar', role: 'Senior Web Developer', team: 'digital', emails: ['akhil.kumar@justwords.in'], gids: ['1216554122595657'] },
-    { ec: 'JW260', name: 'Anjali Sharma', role: 'Quality Analyst Intern', team: 'digital', emails: ['anjali.sharma@justwordstrainings.com'], gids: ['1218081165390881'] },
+    { ec: 'JW260', name: 'Anjali Sharma', role: 'Quality Analyst Intern', team: 'digital', emails: ['anjali.sharma@justwordstrainings.com', 'anjali.sharma@justwords.in'], gids: ['1218081165390881'] },
     { ec: 'JW263', name: 'Bhavesh Parihar', role: 'Project Manager - Digital Marketing', team: 'digital', emails: [], gids: [] },
     { ec: 'JW265', name: 'Bablu Pal', role: 'Web Developer', team: 'digital', emails: ['bablu.pal@justwords.in'], gids: ['1220374473057044'] },
     { ec: 'JW268', name: 'Neha Thakur', role: 'Performance Marketing Manager', team: 'digital', emails: ['neha.thakur@justwords.in'], gids: ['1220930413788829'] },
@@ -192,8 +196,13 @@
       const a = t.assignee;
       if (a && (a.name || a.email || a.gid)) {
         bump(a, (r) => {
-          r.totalTasks++;
-          if (!t.completed) { const due = parseDate(t.due_at || t.due_on); if (due && +due < todayMs) r.overdue++; }
+          // "Total open task as on date": count only tasks still open as of the
+          // as-of date (callers pass tasks whose `completed` already reflects
+          // that date). Overdue is the open subset past its due date.
+          if (!t.completed) {
+            r.totalTasks++;
+            const due = parseDate(t.due_at || t.due_on); if (due && +due < todayMs) r.overdue++;
+          }
         });
       }
       getEntries(t.gid).forEach((en) => {

@@ -69,7 +69,7 @@
 
       <div style="margin-top:22px;padding-top:18px;border-top:1px solid var(--border-soft)">
         <label for="mail-team" style="font-size:11px;color:var(--text-faint);text-transform:uppercase;letter-spacing:.06em;font-weight:600;display:block;margin-bottom:5px">Manager email</label>
-        <p class="dev-note" style="margin-top:0">Each manager is emailed their own team's work records automatically (default 9:30 AM IST). Send one now to test — set <code>MAIL_TEST_TO</code> in .env first so it goes to you, not the real managers.</p>
+        <p class="dev-note" style="margin-top:0">Each manager is emailed their own team's work records automatically. Set the schedule, recipients and SMTP under <b>Settings</b>. The button below sends a <b>test</b> to the Test recipient configured there (not the real managers).</p>
         <div class="dev-row" style="margin-bottom:10px">
           <div>
             <select id="mail-team" class="dev-select">

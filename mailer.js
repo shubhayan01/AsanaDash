@@ -9,13 +9,14 @@
  * Previous Work Records tab uses), so the email and the dashboard always agree.
  * Sending is via SMTP (nodemailer) so it works unattended on the server.
  *
- * Config (all via env — nothing is sent unless SMTP is configured):
- *   SMTP_HOST, SMTP_PORT (default 587), SMTP_SECURE ("true" for 465),
- *   SMTP_USER, SMTP_PASS, SMTP_FROM (defaults to SMTP_USER),
- *   MAIL_ENABLED ("false" to disable even when SMTP is set),
- *   MAIL_TEST_TO (if set, ALL team emails go here instead of the managers —
- *                 use this to verify before going live),
- *   MAIL_CC (optional, added as Cc to every team email).
+ * Who receives what is read LIVE from settings.js on every send, so edits made
+ * on the Settings screen take effect without a restart:
+ *   • mail.smtp            — host / port / secure / user / pass / from
+ *   • mail.enabled         — master on/off
+ *   • mail.dashboardUrl    — the "Open Asana Dash" button target in the email
+ *   • mail.globalCc        — Cc added to every team email
+ *   • mail.teams[key]      — { enabled, to (manager), cc } per team
+ *   • mail.testTo          — where a manual TEST send is routed instead
  */
 
 'use strict';
@@ -23,26 +24,28 @@
 const nodemailer = require('nodemailer');
 const Roster = require('./public/js/roster.js');
 
-function createMailer(opts = {}) {
-  const host = opts.host || process.env.SMTP_HOST || '';
-  const port = +(opts.port || process.env.SMTP_PORT || 587);
-  const secure = String(opts.secure != null ? opts.secure : process.env.SMTP_SECURE).toLowerCase() === 'true' || port === 465;
-  const user = opts.user || process.env.SMTP_USER || '';
-  const pass = opts.pass || process.env.SMTP_PASS || '';
-  const from = opts.from || process.env.SMTP_FROM || user;
-  const testTo = (opts.testTo || process.env.MAIL_TEST_TO || '').trim();
-  const cc = (opts.cc || process.env.MAIL_CC || '').trim();
-  const enabled = String(process.env.MAIL_ENABLED || 'true').toLowerCase() !== 'false' && !!host && !!user && !!pass;
+// `getSettings` returns the effective settings object (settings.js `load`).
+// A plain object may also be passed (handy for tests).
+function createMailer(deps = {}) {
+  const getSettings = typeof deps.getSettings === 'function'
+    ? deps.getSettings
+    : () => (deps.settings || { mail: {} });
 
-  let transport = null;
-  if (enabled) {
-    transport = nodemailer.createTransport({ host, port, secure, auth: { user, pass } });
+  const mailCfg = () => (getSettings().mail || {});
+  const smtpCfg = () => (mailCfg().smtp || {});
+
+  function configured() {
+    const m = mailCfg(), s = smtpCfg();
+    return !!(m.enabled !== false && s.host && s.user && s.pass);
+  }
+  function transportFor(s) {
+    const port = +(s.port || 587) || 587;
+    const secure = s.secure === true || port === 465;
+    return nodemailer.createTransport({ host: s.host, port, secure, auth: { user: s.user, pass: s.pass } });
   }
 
-  function configured() { return enabled; }
-
   /* ─── HTML building ─────────────────────────────────────────── */
-  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const esc = (v) => String(v == null ? '' : v).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const utilColor = (p) => p >= 90 ? '#16a34a' : p >= 60 ? '#d97706' : '#dc2626';
 
   function utilTd(min, cap) {
@@ -65,7 +68,7 @@ function createMailer(opts = {}) {
     </tr>`;
   }
   function teamTable(team) {
-    const cols = ['Associate', 'Total tasks', 'Overdue', 'Hrs prev-day', 'Util /9h', 'Hrs 7d', 'Util /44h', 'Hrs 30d', 'Util /190h'];
+    const cols = ['Associate', 'Total open task as on date', 'Over due task as on date', 'Actual hrs prev. wd', `Util /${Roster.CAP_DAY}h`, 'Actual hrs last 7 wd', `Util /${Roster.CAP_7}h`, 'Actual hrs last 30 wd', `Util /${Roster.CAP_30}h`];
     const header = cols.map((c, i) => `<th align="${i ? 'right' : 'left'}" style="padding:8px 10px;background:#f3f2fb;border-bottom:2px solid #ddd;font-size:12px;color:#555">${esc(c)}</th>`).join('');
     const t = team.totals;
     const totalRow = `<tr style="background:#f3f2fb;font-weight:700">
@@ -82,15 +85,35 @@ function createMailer(opts = {}) {
         <tbody>${team.members.map(memberRow).join('')}${totalRow}</tbody>
       </table>`;
   }
-  function wrap(title, intro, bodyHtml, asOfLabel) {
-    return `<div style="font-family:Inter,Arial,sans-serif;color:#1a1a1a;max-width:860px;margin:0 auto;padding:4px">
-      <h1 style="font-size:20px;margin:0 0 4px">${esc(title)}</h1>
-      <p style="color:#777;margin:0 0 2px;font-size:13px">${esc(asOfLabel)}</p>
-      <p style="color:#555;font-size:13px;margin:10px 0 0">${intro}</p>
-      ${bodyHtml}
-      <p style="color:#999;font-size:11px;margin-top:26px;border-top:1px solid #eee;padding-top:10px">
-        Total tasks &amp; overdue are counted till date (all tasks since Jan 2026). Hours = tracked time credited to whoever logged it in Asana.
-        Utilisation vs capacity: 9h/day · 44h/7 days · 190h/30 days. Sent automatically by Asana Dash.</p>
+
+  // A tappable button that opens the dashboard. Rendered as a bulletproof
+  // table so it survives Outlook/Gmail; falls back to a plain link if no URL
+  // is configured.
+  function ctaButton(url) {
+    if (!url) return '';
+    const u = esc(url);
+    return `<table cellspacing="0" cellpadding="0" style="margin:18px 0 4px"><tr>
+      <td style="border-radius:8px;background:#6d5efc">
+        <a href="${u}" target="_blank" style="display:inline-block;padding:11px 22px;font-family:Inter,Arial,sans-serif;font-size:14px;font-weight:600;color:#ffffff;text-decoration:none;border-radius:8px">Open Asana Dash →</a>
+      </td></tr></table>`;
+  }
+
+  function wrap(title, intro, bodyHtml, asOfLabel, dashboardUrl) {
+    const brandLink = dashboardUrl ? `<a href="${esc(dashboardUrl)}" target="_blank" style="color:#ffffff;text-decoration:none">Asana<b>Dash</b></a>` : 'Asana<b>Dash</b>';
+    return `<div style="background:#f4f4f8;padding:22px 0;font-family:Inter,Arial,sans-serif">
+      <div style="max-width:880px;margin:0 auto;background:#ffffff;border-radius:14px;overflow:hidden;border:1px solid #eceaf6">
+        <div style="background:#1b1830;padding:16px 26px;color:#ffffff;font-size:15px;font-weight:700;letter-spacing:.2px">${brandLink}</div>
+        <div style="padding:22px 26px 28px;color:#1a1a1a">
+          <h1 style="font-size:20px;margin:0 0 4px">${esc(title)}</h1>
+          <p style="color:#777;margin:0 0 2px;font-size:13px">${esc(asOfLabel)}</p>
+          <p style="color:#555;font-size:13px;margin:10px 0 0">${intro}</p>
+          ${ctaButton(dashboardUrl)}
+          ${bodyHtml}
+          <p style="color:#999;font-size:11px;margin-top:26px;border-top:1px solid #eee;padding-top:10px">
+            Total open task &amp; over due are counted as on the date (open tasks only). Hours = tracked time credited to whoever logged it in Asana.
+            Utilisation vs capacity: ${Roster.CAP_DAY}h/day · ${Roster.CAP_7}h/7 days · ${Roster.CAP_30}h/30 days. Sent automatically by Asana Dash.</p>
+        </div>
+      </div>
     </div>`;
   }
 
@@ -99,7 +122,7 @@ function createMailer(opts = {}) {
   /* ─── Build one manager's message ──────────────────────────── */
   // A regular manager gets ONLY their own team. Leadership (rollup) gets every
   // team plus any unmatched "others".
-  function messageForTeam(team, records) {
+  function messageForTeam(team, records, dashboardUrl) {
     const asOf = dateLabel();
     if (team.rollup) {
       const bodyTeams = records.teams.map(teamTable).join('');
@@ -109,46 +132,65 @@ function createMailer(opts = {}) {
         : '';
       return {
         subject: `Company work records (all teams) — ${new Date().toLocaleDateString('en-IN')}`,
-        html: wrap('Company work records — all teams', 'Full roll-up across every team.', bodyTeams + others, asOf),
+        html: wrap('Company work records — all teams', 'Full roll-up across every team.', bodyTeams + others, asOf, dashboardUrl),
       };
     }
     const found = records.teams.find((t) => t.key === team.key);
     if (!found) return null;
     return {
       subject: `${team.label} — work records ${new Date().toLocaleDateString('en-IN')}`,
-      html: wrap(`${team.label} — work records`, `Hi ${esc((team.managerName || '').split(' ')[0] || 'there')}, here is your team's latest snapshot.`, teamTable(found), asOf),
+      html: wrap(`${team.label} — work records`, `Hi ${esc((team.managerName || '').split(' ')[0] || 'there')}, here is your team's latest snapshot.`, teamTable(found), asOf, dashboardUrl),
     };
   }
 
-  /* ─── Send to all managers ─────────────────────────────────── */
-  async function sendTeamReports(records, { onlyTeam } = {}) {
-    if (!enabled) return { sent: 0, skipped: 'SMTP not configured (set SMTP_HOST/USER/PASS)', results: [] };
+  /* ─── Send to all managers ───────────────────────────────────
+   * onlyTeam : restrict to a single team key.
+   * test     : route EVERYTHING to mail.testTo (and prefix [TEST]); used by
+   *            the "Send test" button so real managers aren't mailed. */
+  async function sendTeamReports(records, { onlyTeam, test } = {}) {
+    const m = mailCfg(), s = smtpCfg();
+    if (m.enabled === false) return { sent: 0, skipped: 'Email is turned off in Settings.', results: [] };
+    if (!(s.host && s.user && s.pass)) return { sent: 0, skipped: 'SMTP not configured — fill it in under Settings.', results: [] };
+    const testTo = (m.testTo || '').trim();
+    if (test && !testTo) return { sent: 0, skipped: 'No test recipient set — add one under Settings.', results: [] };
+
+    const transport = transportFor(s);
+    const from = s.from || s.user;
+    const teamsCfg = m.teams || {};
+    const globalCc = (m.globalCc || '').trim();
     const results = [];
     let sent = 0;
+
     for (const team of Roster.TEAMS) {
       if (onlyTeam && team.key !== onlyTeam) continue;
-      const to = testTo || team.managerEmail;
-      if (!to) { results.push({ team: team.key, ok: false, error: 'no manager email' }); continue; }
-      const msg = messageForTeam(team, records);
+      const cfg = teamsCfg[team.key] || {};
+      if (!test && cfg.enabled === false) { results.push({ team: team.key, ok: false, error: 'disabled in settings' }); continue; }
+
+      const to = test ? testTo : (cfg.to || team.managerEmail || '');
+      const cc = test ? '' : [cfg.cc, globalCc].map((x) => (x || '').trim()).filter(Boolean).join(',');
+      if (!to) { results.push({ team: team.key, ok: false, error: 'no recipient (To) set' }); continue; }
+
+      const msg = messageForTeam(team, records, m.dashboardUrl);
       if (!msg) { results.push({ team: team.key, ok: false, error: 'no data for team' }); continue; }
       try {
         const info = await transport.sendMail({
           from, to, cc: cc || undefined,
-          subject: (testTo ? '[TEST] ' : '') + msg.subject,
+          subject: (test ? '[TEST] ' : '') + msg.subject,
           html: msg.html,
         });
         sent++;
-        results.push({ team: team.key, ok: true, to, id: info.messageId });
+        results.push({ team: team.key, ok: true, to, cc: cc || undefined, id: info.messageId });
       } catch (e) {
         results.push({ team: team.key, ok: false, to, error: String(e && e.message || e) });
       }
     }
-    return { sent, testMode: !!testTo, results };
+    return { sent, testMode: !!test, results };
   }
 
   async function verify() {
-    if (!enabled) return { ok: false, error: 'SMTP not configured' };
-    try { await transport.verify(); return { ok: true }; }
+    const s = smtpCfg();
+    if (!(s.host && s.user && s.pass)) return { ok: false, error: 'SMTP not configured' };
+    try { await transportFor(s).verify(); return { ok: true }; }
     catch (e) { return { ok: false, error: String(e && e.message || e) }; }
   }
 

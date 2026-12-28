@@ -20,6 +20,7 @@ const session = require('express-session');
 const cron = require('node-cron');
 const { createSnapshot } = require('./snapshot');
 const { createMailer } = require('./mailer');
+const Settings = require('./settings');
 
 const app = express();
 
@@ -109,8 +110,10 @@ function ensureFreshDay() {
 const snapshot = createSnapshot({ token: ASANA_TOKEN, since: FETCH_SINCE });
 
 // Scheduled manager email — reads the (freshly refreshed) cache and mails each
-// manager their own team's work records. Sends nothing unless SMTP is set up.
-const mailer = createMailer();
+// manager their own team's work records. Recipients, schedule and SMTP are read
+// LIVE from settings.js on every send, so Settings-screen edits take effect
+// without a restart. Sends nothing unless SMTP is set up and email is enabled.
+const mailer = createMailer({ getSettings: Settings.load });
 
 async function runScheduledEmail(reason) {
   if (!mailer.configured()) return;
@@ -132,7 +135,20 @@ cron.schedule('0 0 * * *', () => {
 }, { timezone: 'Asia/Kolkata' });
 
 // Scheduled manager email (default 9:30 AM IST, after the cache has refreshed).
-cron.schedule(MAIL_CRON, () => runScheduledEmail('scheduled'), { timezone: 'Asia/Kolkata' });
+// The schedule lives in settings, so re-read it whenever settings change and
+// swap the cron job in place — no restart needed to change the send time.
+let mailTask = null;
+function scheduleMail() {
+  const expr = (Settings.load().mail || {}).schedule || MAIL_CRON;
+  if (mailTask) { mailTask.stop(); mailTask = null; }
+  if (!cron.validate(expr)) {
+    console.log(`  ⚠  Ignoring invalid mail schedule "${expr}" — keeping email unscheduled.`);
+    return null;
+  }
+  mailTask = cron.schedule(expr, () => runScheduledEmail('scheduled'), { timezone: 'Asia/Kolkata' });
+  return expr;
+}
+scheduleMail();
 
 /* ─── Helpers ───────────────────────────────────────────────── */
 
@@ -325,27 +341,54 @@ app.post('/api/purge-cache', requireDev, async (req, res) => {
   }
 });
 
-// Developer-only: send the manager email right now (for testing the schedule).
-// Set MAIL_TEST_TO in .env first so it goes to you, not the real managers.
-// Optional body { team: "content" } sends just one team. Returns the per-team
-// result so you can see exactly what was sent / why something was skipped.
-app.post('/api/send-reports', requireDev, async (req, res) => {
+// Send the manager email right now. Body options:
+//   { test: true }          → route everything to the test recipient (safe)
+//   { team: "content" }     → send just one team
+// Returns the per-team result so you can see exactly what was sent / skipped.
+app.post('/api/send-reports', requireAuth, async (req, res) => {
   res.set('Cache-Control', 'no-store');
-  if (!mailer.configured()) return res.status(400).json({ error: 'SMTP not configured — set SMTP_HOST/SMTP_USER/SMTP_PASS in .env' });
   try {
     const records = await snapshot.computeWorkRecords();
     const onlyTeam = req.body && req.body.team ? String(req.body.team) : undefined;
-    const out = await mailer.sendTeamReports(records, { onlyTeam });
+    const test = !!(req.body && req.body.test);
+    const out = await mailer.sendTeamReports(records, { onlyTeam, test });
     res.json(out);
   } catch (e) {
     res.status(502).json({ error: 'send failed', detail: String(e) });
   }
 });
 
-// Developer-only: verify the SMTP connection without sending anything.
-app.get('/api/mail-status', requireDev, async (req, res) => {
+// Verify the SMTP connection without sending anything.
+app.get('/api/mail-status', requireAuth, async (req, res) => {
   res.set('Cache-Control', 'no-store');
   res.json({ configured: mailer.configured(), ...(mailer.configured() ? await mailer.verify() : {}) });
+});
+
+/* ─── Settings (automated email config) ─────────────────────────
+ * Read + write the live email settings: SMTP connection, send schedule, the
+ * dashboard link in the email, and per-team recipients (manager "To" + "Cc").
+ * The SMTP password is never returned to the browser (publicView redacts it to
+ * a boolean); sending an empty password on save keeps the stored one. */
+app.get('/api/settings', requireAuth, (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json(Settings.publicView());
+});
+
+app.post('/api/settings', requireAuth, (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const patch = (req.body && req.body.mail) ? { mail: req.body.mail } : null;
+  if (!patch) return res.status(400).json({ error: 'Expected { mail: {...} }' });
+  // Validate the cron expression early so a typo can't silently stop the job.
+  if (patch.mail.schedule != null && patch.mail.schedule !== '' && !cron.validate(String(patch.mail.schedule))) {
+    return res.status(400).json({ error: `"${patch.mail.schedule}" is not a valid cron schedule (e.g. "30 9 * * *" = 9:30 AM).` });
+  }
+  try {
+    Settings.save(patch);
+    scheduleMail(); // adopt a changed schedule immediately
+    res.json(Settings.publicView());
+  } catch (e) {
+    res.status(500).json({ error: 'Could not save settings', detail: String(e && e.message || e) });
+  }
 });
 
 /* ─── Groq proxy ────────────────────────────────────────────── */
@@ -383,9 +426,10 @@ app.listen(PORT, () => {
   // (e.g. after a redeploy). Does not block the server from accepting requests;
   // the frontend falls back to live fetch until this finishes.
   if (ASANA_TOKEN) { console.log('  📸 Warming snapshot in the background…'); snapshot.refreshAll(); }
+  const mailSchedule = (Settings.load().mail || {}).schedule || MAIL_CRON;
   console.log(mailer.configured()
-    ? `  ✉  Manager email ON — schedule "${MAIL_CRON}" IST${process.env.MAIL_TEST_TO ? ` · TEST mode → ${process.env.MAIL_TEST_TO}` : ''}.\n`
-    : '  ✉  Manager email OFF — set SMTP_HOST/SMTP_USER/SMTP_PASS in .env to enable.\n');
+    ? `  ✉  Manager email ON — schedule "${mailSchedule}" IST. Edit recipients/schedule under Settings.\n`
+    : '  ✉  Manager email OFF — configure SMTP under Settings (or SMTP_HOST/USER/PASS in .env) to enable.\n');
   if (!ASANA_TOKEN || !GROQ_API_KEY || !ADMIN_PASS) {
     console.log('  ⚠  Missing config. Copy .env.example to .env and fill in:');
     if (!ADMIN_PASS) console.log('     - ADMIN_PASS');

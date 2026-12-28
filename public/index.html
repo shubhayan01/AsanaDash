@@ -21,6 +21,7 @@
         <button class="nav-item" data-view="custom"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>Custom Report</span></button>
         <button class="nav-item" data-view="daily"><svg viewBox="0 0 24 24"><path d="M9 11l3 3L22 4M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg><span>Daily Target</span></button>
         <button class="nav-item" data-view="prev"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M7 14l3-3 3 3 5-6"/></svg><span>Previous Work Records</span></button>
+        <button class="nav-item" data-view="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span>Settings</span></button>
       </nav>
       <div class="sidebar-foot">
         <button id="theme-btn" class="ghost-btn"><span>◐ Theme</span></button>
@@ -155,6 +156,17 @@
 
         <div id="prev-body">
           <div class="placeholder"><div class="placeholder-icon">📋</div><h3>Loading…</h3></div>
+        </div>
+      </section>
+
+      <!-- ══ SETTINGS (automated email) ══ -->
+      <section id="view-settings" class="view" hidden>
+        <div class="view-title">
+          <h1>Settings <span class="report-tag">Automated email</span></h1>
+          <p class="muted">Set up the daily manager email — SMTP connection, when it sends, and who each team's report goes to.</p>
+        </div>
+        <div id="settings-body">
+          <div class="placeholder"><div class="placeholder-icon">⚙️</div><h3>Loading settings…</h3></div>
         </div>
       </section>
     </div>

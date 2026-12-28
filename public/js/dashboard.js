@@ -46,6 +46,10 @@ function fmtDuration(min) { min = Math.round(min || 0); if (!min) return '0m'; c
 function fmtDate(d) { return d ? new Date(d).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : '—'; }
 function fmtDateTime(d) { return d ? new Date(d).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '—'; }
 function parseDate(s) { return s ? new Date(/^\d{4}-\d{2}-\d{2}$/.test(s) ? s + 'T00:00:00' : s) : null; }
+// <input type="date"> uses local YYYY-MM-DD; convert to/from a local
+// start-of-day ms so the as-of picker lines up with the day boundary.
+function toDateInput(ms) { const d = new Date(ms); const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`; }
+function dateInputToMs(s) { if (!/^\d{4}-\d{2}-\d{2}$/.test(s || '')) return null; const d = new Date(s + 'T00:00:00'); return isNaN(d) ? null : +d; }
 
 async function mapPool(items, size, fn, onProgress) {
   const out = new Array(items.length); let i = 0, done = 0;
@@ -1630,14 +1634,36 @@ function exportDaily() {
 // tasks touched in the last ~35 days — enough to fill the 30-day hours window
 // without the whole year's entry calls.
 const PREV_ENTRY_DAYS = 35;
-const PREV_TASK_FIELDS = 'name,completed,completed_at,due_on,due_at,modified_at,permalink_url,assignee.name,assignee.email,assignee.gid,actual_time_minutes';
+const PREV_TASK_FIELDS = 'name,completed,completed_at,created_at,due_on,due_at,modified_at,permalink_url,assignee.name,assignee.email,assignee.gid,actual_time_minutes';
 
-async function loadPrevRecords() {
+// Re-shape the raw tasks to how they looked AS OF a chosen date, so picking a
+// past date (e.g. 1 Nov) shows that day's reality rather than today's:
+//   • drop tasks created after the as-of date (they didn't exist yet);
+//   • a task counts as "completed" only if it was completed on/before as-of —
+//     otherwise it was still open then, so overdue is judged against as-of too.
+// Tracked-time windows are handled by the engine (it buckets by entered_on
+// relative to as-of), so they need no change here.
+function asOfSnapshot(tasks, asOfMs) {
+  const end = asOfMs + DAY; // include the whole chosen day
+  return (tasks || []).reduce((out, t) => {
+    const created = t.created_at ? +new Date(t.created_at) : null;
+    if (created != null && created >= end) return out; // not created yet
+    const completedThen = t.completed && t.completed_at && +new Date(t.completed_at) < end;
+    out.push(completedThen === t.completed ? t : { ...t, completed: !!completedThen });
+    return out;
+  }, []);
+}
+
+// `asOf` (ms, start-of-day) defaults to today. Entries are read for tasks
+// touched within ~35 days BEFORE the as-of date, which is enough to fill the
+// 30-day hours window for whatever date is picked.
+async function loadPrevRecords(asOf) {
+  const asOfMs = asOf != null ? +asOf : +startOfToday();
   const body = $('#prev-body');
   if (!state.projects.length) { body.innerHTML = `<div class="banner warn" style="margin:0">No projects loaded for this workspace yet.</div>`; return; }
   const gids = state.projects.map((p) => p.gid);
   const onProgress = (msg) => { const s = body.querySelector('.progress-note > span'); if (s) s.textContent = msg; else body.innerHTML = `<div class="card"><div class="progress-note"><div class="spinner"></div><span>${esc(msg)}</span></div></div>`; };
-  const entryCutoff = +startOfToday() - PREV_ENTRY_DAYS * DAY;
+  const entryCutoff = asOfMs - PREV_ENTRY_DAYS * DAY;
   try {
     // 1) Every task TILL DATE (modified since the Jan-2026 floor) — few fields,
     //    no per-task calls. Gives total-assigned + overdue counts across all time.
@@ -1660,7 +1686,7 @@ async function loadPrevRecords() {
       entriesByTask[t.gid] = data;
       onProgress(`Reading tracked time… ${++eDone}/${timed.length} tasks`);
     });
-    state.prev = { tasks, entriesByTask, builtAt: Date.now(), asOf: +startOfToday(), scanned: tasks.length, timed: timed.length };
+    state.prev = { tasks, entriesByTask, builtAt: Date.now(), asOf: asOfMs, scanned: tasks.length, timed: timed.length };
     renderPrev();
   } catch (e) {
     body.innerHTML = `<div class="banner error" style="margin:0">Couldn’t load previous work records: ${esc(e.message)}</div>`;
@@ -1668,8 +1694,10 @@ async function loadPrevRecords() {
 }
 
 const PREV_COLS = [
-  'Associate', 'Total tasks', 'Overdue', 'Hrs — prev. day', 'Util % (/9h)',
-  'Hrs — 7 days', 'Util % (/44h)', 'Hrs — 30 days', 'Util % (/190h)',
+  'Associate', 'Total open task as on date', 'Over due task as on date',
+  'Actual hrs from previous working day', `Util % (/${Roster.CAP_DAY}h)`,
+  'Actual hrs from last 7 wd', `Util % (/${Roster.CAP_7}h)`,
+  'Actual hrs from last 30 wd', `Util % (/${Roster.CAP_30}h)`,
 ];
 const utilCls = (p) => p >= 90 ? 'u-hi' : p >= 60 ? 'u-mid' : 'u-lo';
 // `bucket` (optional) makes the cell a clickable drill target for that column.
@@ -1705,7 +1733,9 @@ function prevMemberRow(r) {
    table is built from, bucketed identically to Roster.computeRecords so the
    numbers always match the cell you clicked. */
 function buildPrevDrill() {
-  const { tasks, entriesByTask, asOf } = state.prev;
+  const { entriesByTask, asOf } = state.prev;
+  // Use the same as-of-adjusted task set the table is built from.
+  const tasks = (state._prevView && state._prevView.asOf === asOf) ? state._prevView.tasks : asOfSnapshot(state.prev.tasks, asOf);
   const asOfD = new Date(asOf); asOfD.setHours(0, 0, 0, 0);
   const todayMs = +asOfD;
   const prevDay = Roster.previousWorkingDay(todayMs);
@@ -1723,8 +1753,11 @@ function buildPrevDrill() {
     const a = t.assignee;
     if (a && (a.name || a.email || a.gid)) {
       const d = slot(keyOf(a));
-      d.assigned.push(t);
-      if (!t.completed) { const due = Roster.parseDate(t.due_at || t.due_on); if (due && +due < todayMs) d.overdue.push(t); }
+      // Only open-as-of-date tasks, to match the "Total open task" column.
+      if (!t.completed) {
+        d.assigned.push(t);
+        const due = Roster.parseDate(t.due_at || t.due_on); if (due && +due < todayMs) d.overdue.push(t);
+      }
     }
     getEntries(t.gid).forEach((en) => {
       const dd = en.entered_on ? Roster.parseDate(en.entered_on) : null; if (!dd) return;
@@ -1740,11 +1773,11 @@ function buildPrevDrill() {
   return drill;
 }
 const PREV_BUCKETS = {
-  assigned: { title: 'All assigned tasks', kind: 'task' },
-  overdue: { title: 'Overdue tasks', kind: 'task', overdue: true },
+  assigned: { title: 'Open tasks as on date', kind: 'task' },
+  overdue: { title: 'Overdue tasks as on date', kind: 'task', overdue: true },
   prev: { title: 'Tasks worked on — previous working day', kind: 'time' },
-  d7: { title: 'Tasks worked on — last 7 days', kind: 'time' },
-  d30: { title: 'Tasks worked on — last 30 days', kind: 'time' },
+  d7: { title: 'Tasks worked on — last 7 working days', kind: 'time' },
+  d30: { title: 'Tasks worked on — last 30 working days', kind: 'time' },
 };
 function taskCellLink(name, url) {
   return url ? `<a href="${esc(url)}" target="_blank" rel="noopener" class="drill-link">${esc(name || '(untitled)')} <span class="ext">↗</span></a>` : `<span>${esc(name || '(untitled)')}</span>`;
@@ -1823,12 +1856,15 @@ function prevTeamTotalRow(t, label) {
 function renderPrev() {
   const body = $('#prev-body');
   state._prevDrill = null; // rebuilt lazily on first cell click of this render
-  const res = Roster.computeRecords(state.prev.tasks, state.prev.entriesByTask, state.prev.asOf);
+  // Snapshot the tasks as of the chosen date (default today), then compute.
+  const viewTasks = asOfSnapshot(state.prev.tasks, state.prev.asOf);
+  state._prevView = { asOf: state.prev.asOf, tasks: viewTasks };
+  const res = Roster.computeRecords(viewTasks, state.prev.entriesByTask, state.prev.asOf);
 
   const sectionFor = (team) => {
     const rows = team.members;
     const t = team.totals;
-    const meta = `${t.members} member${t.members !== 1 ? 's' : ''} · ${t.totalTasks} tasks · ${t.overdue} overdue · ${Roster.hrs(t.min30)}h in 30d`;
+    const meta = `${t.members} member${t.members !== 1 ? 's' : ''} · ${t.totalTasks} open · ${t.overdue} overdue · ${Roster.hrs(t.min30)}h in 30d`;
     const mgr = team.managerName ? ` · lead: ${esc(team.managerName)}` : '';
     return `<tbody class="pr-team" data-team="${esc(team.key)}">
       <tr class="pr-team-head"><td class="pr-firstcol" colspan="${PREV_COLS.length}"><span class="pr-team-name">${esc(team.label)}</span><span class="pr-team-meta">${esc(meta)}${mgr}</span></td></tr>
@@ -1851,15 +1887,22 @@ function renderPrev() {
   const asOf = fmtDate(state.prev.asOf);
   const prevLabel = new Date(res.prevDay.dateMs).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
   const scanNote = state.prev.scanned != null ? ` · ${state.prev.scanned.toLocaleString()} tasks scanned` : '';
+  const isToday = state.prev.asOf === +startOfToday();
+  const asOfInputVal = toDateInput(state.prev.asOf);
+  const todayInputVal = toDateInput(+startOfToday());
 
   body.innerHTML = `
     <div class="card pr-card">
       <div class="ov-head pr-head">
         <div class="pr-title">
           <h3>Team-wise work records</h3>
-          <span class="pr-asof">as of ${esc(asOf)} · prev. day ${esc(prevLabel)}${esc(scanNote)}</span>
+          <span class="pr-asof">as of ${esc(asOf)} · prev. day ${esc(prevLabel)}${esc(scanNote)}${isToday ? '' : ' · <b>viewing a past date</b>'}</span>
         </div>
         <div class="ov-tools">
+          <label class="pr-asof-pick" title="Show the data as it stood on this date">As of
+            <input type="date" class="input" id="prev-asof" value="${esc(asOfInputVal)}" max="${esc(todayInputVal)}">
+          </label>
+          <button class="export-btn" id="prev-today" title="Jump back to today"${isToday ? ' disabled' : ''}>Today</button>
           <input class="input ov-search" id="prev-search" placeholder="Search associate…" value="${esc(state.prevFilter.search)}">
           <select class="select" id="prev-team">${teamOpts}</select>
           <button class="export-btn" id="prev-csv">⬇ CSV</button>
@@ -1872,7 +1915,16 @@ function renderPrev() {
 
   $('#prev-team').value = (res.teams.some((t) => t.key === state.prevFilter.team) || state.prevFilter.team === '__others__') ? state.prevFilter.team : 'all';
   $('#prev-csv').addEventListener('click', () => exportPrev(res));
-  $('#prev-reload').addEventListener('click', () => { state.prev = null; loadPrevRecords(); });
+  $('#prev-reload').addEventListener('click', () => { const keep = state.prev.asOf; state.prev = null; loadPrevRecords(keep); });
+  // As-of date: reload the window for the chosen date (entries are fetched
+  // relative to it). Jumping dates mostly hits the daily cache, so it's quick.
+  $('#prev-asof').addEventListener('change', (e) => {
+    const picked = dateInputToMs(e.target.value);
+    if (picked == null) return;
+    const clamped = Math.min(picked, +startOfToday());
+    state.prev = null; loadPrevRecords(clamped);
+  });
+  $('#prev-today').addEventListener('click', () => { if (state.prev.asOf !== +startOfToday()) { state.prev = null; loadPrevRecords(+startOfToday()); } });
   // Click any drillable cell → open that person's task list for that column.
   const tbl = body.querySelector('table.pr-table');
   if (tbl) tbl.addEventListener('click', (e) => {
@@ -1907,8 +1959,8 @@ function applyPrevFilter() {
 }
 
 function exportPrev(res) {
-  const header = ['Team', 'Associate', 'E-code', 'Role', 'Total tasks', 'Overdue',
-    'Hrs prev-day', 'Util% /9h', 'Hrs 7d', 'Util% /44h', 'Hrs 30d', 'Util% /190h'];
+  const header = ['Team', 'Associate', 'E-code', 'Role', 'Total open task as on date', 'Over due task as on date',
+    'Actual hrs from previous working day', `Util% /${Roster.CAP_DAY}h`, 'Actual hrs from last 7 wd', `Util% /${Roster.CAP_7}h`, 'Actual hrs from last 30 wd', `Util% /${Roster.CAP_30}h`];
   const rows = [];
   const line = (team, r) => [
     team, r.name, r.member ? r.member.ec : '', r.member ? r.member.role : '',
@@ -1922,6 +1974,183 @@ function exportPrev(res) {
   downloadCsv(`previous-work-records-${Date.now()}.csv`, header, rows);
 }
 
+/* ═══════════════════════════════════════════════════════════
+   SETTINGS — automated manager email (SMTP, schedule, recipients).
+   The form is built from /api/settings; the SMTP password is never
+   sent to the browser (shown as "saved"), and leaving it blank on
+   save keeps the stored one.
+   ═══════════════════════════════════════════════════════════ */
+let settingsData = null;
+
+async function loadSettingsView() {
+  const body = $('#settings-body');
+  body.innerHTML = `<div class="card"><div class="progress-note"><div class="spinner"></div><span>Loading settings…</span></div></div>`;
+  try { settingsData = await apiJson('/api/settings'); }
+  catch (e) { body.innerHTML = `<div class="banner error" style="margin:0">Couldn’t load settings: ${esc(e.message)}</div>`; return; }
+  renderSettings();
+  refreshMailStatus();
+}
+
+// A daily "HH:MM" ⇄ cron "M H * * *" bridge for the friendly time input.
+function timeFromCron(expr) { const m = /^(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+\*$/.exec(String(expr || '').trim()); if (!m) return ''; const mm = String(m[1]).padStart(2, '0'), hh = String(m[2]).padStart(2, '0'); return `${hh}:${mm}`; }
+function cronFromTime(hhmm) { const m = /^(\d{1,2}):(\d{1,2})$/.exec(hhmm || ''); if (!m) return null; return `${+m[2]} ${+m[1]} * * *`; }
+
+function renderSettings() {
+  const body = $('#settings-body');
+  const m = settingsData.mail || {};
+  const smtp = m.smtp || {};
+  const teams = settingsData.teams || [];
+  const teamCfg = m.teams || {};
+  const dash = m.dashboardUrl || window.location.origin;
+  const dailyTime = timeFromCron(m.schedule);
+
+  const teamRow = (t) => {
+    const c = teamCfg[t.key] || {};
+    const to = c.to != null && c.to !== '' ? c.to : (t.managerEmail || '');
+    const on = c.enabled !== false;
+    return `<tr data-team="${esc(t.key)}">
+      <td class="st-tcell"><label class="st-switch"><input type="checkbox" class="st-enabled" ${on ? 'checked' : ''}><span class="st-slider"></span></label></td>
+      <td><div class="st-teamname">${esc(t.label)}${t.rollup ? ' <span class="report-tag">roll-up</span>' : ''}</div><div class="muted st-sm">${esc(t.managerName || 'No lead set')}</div></td>
+      <td><input class="input st-to" type="text" value="${esc(to)}" placeholder="manager@company.com"></td>
+      <td><input class="input st-cc" type="text" value="${esc(c.cc || '')}" placeholder="cc@company.com, another@…"></td>
+    </tr>`;
+  };
+
+  body.innerHTML = `
+    <div class="card st-card">
+      <div class="st-top">
+        <label class="st-switch lg"><input type="checkbox" id="st-master" ${m.enabled !== false ? 'checked' : ''}><span class="st-slider"></span></label>
+        <div><div class="st-h">Automated daily email</div><div class="muted st-sm">When on, each team's report is emailed on the schedule below.</div></div>
+        <span id="st-mailstatus" class="st-pill">checking…</span>
+      </div>
+
+      <div class="st-grid">
+        <div class="ctrl"><label>Send every day at (IST)</label><input type="time" id="st-time" class="input" value="${esc(dailyTime)}"></div>
+        <div class="ctrl grow"><label>Cron schedule <span class="muted">(advanced — overrides the time)</span></label><input type="text" id="st-cron" class="input" value="${esc(m.schedule || '')}" placeholder="30 9 * * *"></div>
+        <div class="ctrl grow"><label>Dashboard link in the email</label><input type="url" id="st-dash" class="input" value="${esc(dash)}" placeholder="https://your-asana-dash.app"></div>
+        <div class="ctrl grow"><label>Cc on every team email <span class="muted">(optional)</span></label><input type="text" id="st-globalcc" class="input" value="${esc(m.globalCc || '')}" placeholder="leadership@company.com"></div>
+      </div>
+
+      <h3 class="st-section">Who gets each team's report</h3>
+      <p class="muted st-sm">The manager (<b>To</b>) is pre-filled from the roster. Add anyone to <b>Cc</b>, or turn a team off. Separate multiple addresses with commas.</p>
+      <div class="table-wrap">
+        <table class="data st-teams">
+          <thead><tr><th>On</th><th>Team &amp; manager</th><th>To (manager)</th><th>Cc</th></tr></thead>
+          <tbody>${teams.map(teamRow).join('')}</tbody>
+        </table>
+      </div>
+
+      <h3 class="st-section">Email server (SMTP)</h3>
+      <div class="st-grid">
+        <div class="ctrl grow"><label>SMTP host</label><input type="text" id="st-host" class="input" value="${esc(smtp.host || '')}" placeholder="smtp.gmail.com"></div>
+        <div class="ctrl"><label>Port</label><input type="number" id="st-port" class="input" value="${esc(smtp.port || 587)}" placeholder="587"></div>
+        <div class="ctrl"><label>SSL (port 465)</label><label class="st-switch"><input type="checkbox" id="st-secure" ${smtp.secure ? 'checked' : ''}><span class="st-slider"></span></label></div>
+        <div class="ctrl grow"><label>Username</label><input type="text" id="st-user" class="input" value="${esc(smtp.user || '')}" placeholder="you@company.com"></div>
+        <div class="ctrl grow"><label>Password ${smtp.passSet ? '<span class="muted">(saved — leave blank to keep)</span>' : ''}</label><input type="password" id="st-pass" class="input" value="" placeholder="${smtp.passSet ? '•••••••• saved' : 'app password'}" autocomplete="new-password"></div>
+        <div class="ctrl grow"><label>From address <span class="muted">(optional)</span></label><input type="text" id="st-from" class="input" value="${esc(smtp.from || '')}" placeholder="defaults to the username"></div>
+        <div class="ctrl grow"><label>Test recipient <span class="muted">(for “Send test”)</span></label><input type="text" id="st-testto" class="input" value="${esc(m.testTo || '')}" placeholder="you@company.com"></div>
+      </div>
+
+      <div class="st-actions">
+        <button class="primary-btn" id="st-save">Save settings</button>
+        <button class="export-btn" id="st-verify">Verify connection</button>
+        <button class="export-btn" id="st-test">Send test now</button>
+        <button class="export-btn danger" id="st-sendnow">Send to everyone now</button>
+      </div>
+      <div id="st-result" class="st-result" hidden></div>
+    </div>`;
+
+  // Keep the cron field in step when the friendly time changes.
+  $('#st-time').addEventListener('change', (e) => { const c = cronFromTime(e.target.value); if (c) $('#st-cron').value = c; });
+  $('#st-save').addEventListener('click', saveEmailSettings);
+  $('#st-verify').addEventListener('click', verifyMail);
+  $('#st-test').addEventListener('click', () => sendReportsNow(true));
+  $('#st-sendnow').addEventListener('click', () => sendReportsNow(false));
+}
+
+function collectSettings() {
+  const teams = {};
+  $$('#settings-body tbody tr[data-team]').forEach((tr) => {
+    teams[tr.dataset.team] = {
+      enabled: tr.querySelector('.st-enabled').checked,
+      to: tr.querySelector('.st-to').value.trim(),
+      cc: tr.querySelector('.st-cc').value.trim(),
+    };
+  });
+  return {
+    mail: {
+      enabled: $('#st-master').checked,
+      schedule: $('#st-cron').value.trim(),
+      dashboardUrl: $('#st-dash').value.trim(),
+      globalCc: $('#st-globalcc').value.trim(),
+      testTo: $('#st-testto').value.trim(),
+      smtp: {
+        host: $('#st-host').value.trim(),
+        port: +$('#st-port').value || 587,
+        secure: $('#st-secure').checked,
+        user: $('#st-user').value.trim(),
+        pass: $('#st-pass').value, // blank = keep stored password
+        from: $('#st-from').value.trim(),
+      },
+      teams,
+    },
+  };
+}
+
+async function saveEmailSettings() {
+  const btn = $('#st-save'); btn.disabled = true; const t = btn.textContent; btn.textContent = 'Saving…';
+  try {
+    settingsData = await apiJson('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(collectSettings()) });
+    banner('Settings saved.', 'info'); setTimeout(() => banner(''), 2000);
+    renderSettings(); refreshMailStatus();
+  } catch (e) {
+    banner('Could not save: ' + e.message, 'error');
+  } finally { btn.disabled = false; btn.textContent = t; }
+}
+
+async function refreshMailStatus() {
+  const pill = $('#st-mailstatus'); if (!pill) return;
+  try {
+    const s = await apiJson('/api/mail-status');
+    if (!s.configured) { pill.textContent = 'SMTP not set up'; pill.className = 'st-pill warn'; }
+    else if (s.ok) { pill.textContent = '✓ SMTP connected'; pill.className = 'st-pill ok'; }
+    else { pill.textContent = '✕ ' + (s.error || 'SMTP error'); pill.className = 'st-pill bad'; }
+  } catch { pill.textContent = 'status unknown'; pill.className = 'st-pill'; }
+}
+
+async function verifyMail() {
+  const btn = $('#st-verify'); btn.disabled = true;
+  const pill = $('#st-mailstatus'); if (pill) { pill.textContent = 'checking…'; pill.className = 'st-pill'; }
+  await refreshMailStatus();
+  btn.disabled = false;
+}
+
+function showSendResult(out) {
+  const el = $('#st-result'); if (!el) return;
+  el.hidden = false;
+  if (out.skipped) { el.className = 'st-result warn'; el.innerHTML = esc(out.skipped); return; }
+  const rows = (out.results || []).map((r) => {
+    const team = (settingsData.teams.find((t) => t.key === r.team) || {}).label || r.team;
+    return r.ok
+      ? `<li class="ok">✓ <b>${esc(team)}</b> → ${esc(r.to)}${r.cc ? ` <span class="muted">(cc ${esc(r.cc)})</span>` : ''}</li>`
+      : `<li class="bad">✕ <b>${esc(team)}</b> — ${esc(r.error || 'failed')}</li>`;
+  }).join('');
+  el.className = 'st-result ' + (out.sent ? 'ok' : 'warn');
+  el.innerHTML = `<div class="st-sm"><b>${out.sent || 0}</b> email${out.sent === 1 ? '' : 's'} sent${out.testMode ? ' (test mode)' : ''}.</div><ul class="st-reslist">${rows}</ul>`;
+}
+
+async function sendReportsNow(test) {
+  if (!test && !window.confirm('Send the real report to every enabled team and their Cc list now?')) return;
+  const btn = test ? $('#st-test') : $('#st-sendnow');
+  btn.disabled = true; const label = btn.textContent; btn.textContent = 'Sending…';
+  try {
+    const out = await apiJson('/api/send-reports', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ test }) });
+    showSendResult(out);
+  } catch (e) {
+    banner('Send failed: ' + e.message, 'error');
+  } finally { btn.disabled = false; btn.textContent = label; }
+}
+
 /* ─── Views / theme / chrome ───────────────────────────────── */
 function switchView(name) {
   $$('.nav-item').forEach((n) => n.classList.toggle('active', n.dataset.view === name));
@@ -1929,8 +2158,10 @@ function switchView(name) {
   $('#view-custom').hidden = name !== 'custom';
   $('#view-daily').hidden = name !== 'daily';
   $('#view-prev').hidden = name !== 'prev';
+  $('#view-settings').hidden = name !== 'settings';
   if (name === 'daily' && !state.daily.loaded) loadDailySheet(); // lazy first load
   if (name === 'prev' && !state.prev) loadPrevRecords();          // lazy first load
+  if (name === 'settings') loadSettingsView();                    // always refresh
 }
 function applyTheme() { document.documentElement.setAttribute('data-theme', settings.theme); document.documentElement.style.setProperty('--accent', settings.accent); const p = $('#accent-picker'); if (p) p.value = settings.accent; }
 
