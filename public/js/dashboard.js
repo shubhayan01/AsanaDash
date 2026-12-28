@@ -1631,74 +1631,40 @@ function exportDaily() {
 
 // Totals & overdue are counted TILL DATE: tasks are fetched from the Jan-2026
 // fetch floor (FETCH_SINCE_ISO) to now. Time entries are only read for timed
-// tasks touched in the last ~35 days — enough to fill the 30-day hours window
-// without the whole year's entry calls.
-// The report only ever shows the previous working day / last 7 / last 30 days,
-// so we fetch just a 30-day window of tasks (those modified in the 30 days up
-// to the as-of date) instead of every task since the Jan-2026 floor. On first
-// load that's the last 30 days from today; pick an earlier date and it fetches
-// that date's 30-day window. Far fewer tasks per project → much faster load.
-const PREV_WINDOW_DAYS = 30;
-const PREV_TASK_FIELDS = 'name,completed,completed_at,created_at,due_on,due_at,modified_at,permalink_url,assignee.name,assignee.email,assignee.gid,actual_time_minutes';
-
-// Re-shape the raw tasks to how they looked AS OF a chosen date, so picking a
-// past date (e.g. 1 Nov) shows that day's reality rather than today's:
-//   • drop tasks created after the as-of date (they didn't exist yet);
-//   • a task counts as "completed" only if it was completed on/before as-of —
-//     otherwise it was still open then, so overdue is judged against as-of too.
-// Tracked-time windows are handled by the engine (it buckets by entered_on
-// relative to as-of), so they need no change here.
-function asOfSnapshot(tasks, asOfMs) {
-  const end = asOfMs + DAY; // include the whole chosen day
-  return (tasks || []).reduce((out, t) => {
-    const created = t.created_at ? +new Date(t.created_at) : null;
-    if (created != null && created >= end) return out; // not created yet
-    const completedThen = t.completed && t.completed_at && +new Date(t.completed_at) < end;
-    out.push(completedThen === t.completed ? t : { ...t, completed: !!completedThen });
-    return out;
-  }, []);
-}
-
-// `asOf` (ms, start-of-day) defaults to today. Only tasks modified within the
-// 30-day window ending on the as-of date are fetched — enough to fill every
-// column (prev working day / 7 / 30 days) while staying light.
+// The records are computed SERVER-SIDE from the throttled disk cache and come
+// back in one small payload (per-team aggregates + per-person drill lists), so
+// the browser makes NO per-task Asana calls here — which is what used to blow
+// past Asana's rate limit (429s). Projects not cached yet are warmed in the
+// background on the server; while that happens we re-poll so the table fills in.
+let _prevPoll = null;
 async function loadPrevRecords(asOf) {
   const asOfMs = asOf != null ? +asOf : +startOfToday();
   const body = $('#prev-body');
-  if (!state.projects.length) { body.innerHTML = `<div class="banner warn" style="margin:0">No projects loaded for this workspace yet.</div>`; return; }
-  const gids = state.projects.map((p) => p.gid);
-  const onProgress = (msg) => { const s = body.querySelector('.progress-note > span'); if (s) s.textContent = msg; else body.innerHTML = `<div class="card"><div class="progress-note"><div class="spinner"></div><span>${esc(msg)}</span></div></div>`; };
-  // 30-day window up to the as-of date, never earlier than the server floor.
-  const windowStartMs = Math.max(asOfMs - PREV_WINDOW_DAYS * DAY, Date.parse(FETCH_SINCE_ISO) || 0);
-  const sinceIso = new Date(windowStartMs).toISOString();
+  if (_prevPoll) { clearTimeout(_prevPoll); _prevPoll = null; }
+  if (!state.workspaceGid) { body.innerHTML = `<div class="banner warn" style="margin:0">Pick a workspace first.</div>`; return; }
+  if (!state.prev || state.prev.asOf !== asOfMs) {
+    body.innerHTML = `<div class="card"><div class="progress-note"><div class="spinner"></div><span>Loading team work records…</span></div></div>`;
+  }
   try {
-    // 1) Tasks modified in the 30-day window — few fields, no per-task calls.
-    //    Gives the open-task + overdue counts and the set to read time from.
-    const tasks = []; const seenT = new Set(); let done = 0;
-    await mapPool(gids, 10, async (gid) => {
-      let arr;
-      try { arr = await asanaAll(`projects/${gid}/tasks`, `opt_fields=${PREV_TASK_FIELDS}&limit=100&modified_since=${encodeURIComponent(sinceIso)}`); }
-      catch { arr = []; }
-      arr.forEach((t) => { if (!seenT.has(t.gid)) { seenT.add(t.gid); tasks.push(t); } });
-      onProgress(`Scanning tasks (last 30 days)… ${++done}/${gids.length} projects`);
-    });
-    // 2) Time entries for the tasks in that window that logged any time.
-    const timed = tasks.filter((t) => (t.actual_time_minutes || 0) > 0);
-    const entriesByTask = {};
-    let eDone = 0;
-    await mapPool(timed, 12, async (t) => {
-      let data;
-      try { const res = await asanaRetry(`tasks/${t.gid}/time_tracking_entries?opt_fields=duration_minutes,entered_on,created_by.name,created_by.email,created_by.gid`); data = res.data || []; }
-      catch { data = []; }
-      entriesByTask[t.gid] = data;
-      onProgress(`Reading tracked time… ${++eDone}/${timed.length} tasks`);
-    });
-    state.prev = { tasks, entriesByTask, builtAt: Date.now(), asOf: asOfMs, scanned: tasks.length, timed: timed.length };
+    const q = `?workspace=${encodeURIComponent(state.workspaceGid)}&asOf=${encodeURIComponent(toDateInput(asOfMs))}`;
+    const data = await apiJson('/api/work-records' + q);
+    const cov = data.coverage || {};
+    state.prev = {
+      records: data.records, drill: (data.records && data.records.drill) || {},
+      asOf: asOfMs, builtAt: Date.now(),
+      coverage: cov, building: !!data.building,
+    };
     renderPrev();
+    // While the server is still warming projects, refresh so coverage grows.
+    if ((data.building || (cov.known && cov.cached < cov.known)) && switchViewName() === 'prev') {
+      _prevPoll = setTimeout(() => { if (state.prev && state.prev.asOf === asOfMs) loadPrevRecords(asOfMs); }, 5000);
+    }
   } catch (e) {
-    body.innerHTML = `<div class="banner error" style="margin:0">Couldn’t load previous work records: ${esc(e.message)}</div>`;
+    body.innerHTML = `<div class="banner error" style="margin:0">Couldn’t load work records: ${esc(e.message)}</div>`;
   }
 }
+// Which view is currently shown (so the poller stops when you navigate away).
+function switchViewName() { const a = document.querySelector('.nav-item.active'); return a ? a.dataset.view : null; }
 
 const PREV_COLS = [
   'Associate', 'Total open task as on date', 'Over due task as on date',
@@ -1734,51 +1700,10 @@ function prevMemberRow(r) {
 }
 
 /* ─── Drill-down: a person's tasks behind one cell ──────────────
-   Clicking a cell (overdue count, hours, total tasks…) opens a side panel
-   listing exactly those tasks for that person. The per-person task lists are
-   derived here in the browser from the same raw tasks + time entries the
-   table is built from, bucketed identically to Roster.computeRecords so the
-   numbers always match the cell you clicked. */
-function buildPrevDrill() {
-  const { entriesByTask, asOf } = state.prev;
-  // Use the same as-of-adjusted task set the table is built from.
-  const tasks = (state._prevView && state._prevView.asOf === asOf) ? state._prevView.tasks : asOfSnapshot(state.prev.tasks, asOf);
-  const asOfD = new Date(asOf); asOfD.setHours(0, 0, 0, 0);
-  const todayMs = +asOfD;
-  const prevDay = Roster.previousWorkingDay(todayMs);
-  const win7 = todayMs - 7 * DAY, win30 = todayMs - 30 * DAY;
-  const getEntries = (gid) => (entriesByTask && entriesByTask[gid]) || [];
-  const keyOf = (person) => {
-    const mm = Roster.matchPerson(person);
-    if (mm) return 'ec:' + mm.ec;
-    const k = (person && (person.gid || person.email || person.name)) ? String(person.gid || person.email || person.name) : 'Unknown';
-    return 'oth:' + k;
-  };
-  const drill = new Map();
-  const slot = (key) => { let d = drill.get(key); if (!d) { d = { assigned: [], overdue: [], prev: [], d7: [], d30: [] }; drill.set(key, d); } return d; };
-  (tasks || []).forEach((t) => {
-    const a = t.assignee;
-    if (a && (a.name || a.email || a.gid)) {
-      const d = slot(keyOf(a));
-      // Only open-as-of-date tasks, to match the "Total open task" column.
-      if (!t.completed) {
-        d.assigned.push(t);
-        const due = Roster.parseDate(t.due_at || t.due_on); if (due && +due < todayMs) d.overdue.push(t);
-      }
-    }
-    getEntries(t.gid).forEach((en) => {
-      const dd = en.entered_on ? Roster.parseDate(en.entered_on) : null; if (!dd) return;
-      const mins = en.duration_minutes || 0; if (!mins) return;
-      const ms = +dd;
-      const d = slot(keyOf(en.created_by));
-      const row = { gid: t.gid, name: t.name, permalink_url: t.permalink_url, minutes: mins, loggedOn: dd };
-      if (ms >= prevDay.start && ms < prevDay.end) d.prev.push(row);
-      if (ms >= win7 && ms < todayMs) d.d7.push(row);
-      if (ms >= win30 && ms < todayMs) d.d30.push(row);
-    });
-  });
-  return drill;
-}
+   Clicking a cell opens a side panel listing exactly those tasks for that
+   person. The per-person lists come from the server alongside the records
+   (state.prev.drill), keyed identically to each row, so they always match the
+   cell you clicked — and need no extra Asana calls. */
 const PREV_BUCKETS = {
   assigned: { title: 'Open tasks as on date', kind: 'task' },
   overdue: { title: 'Overdue tasks as on date', kind: 'task', overdue: true },
@@ -1804,7 +1729,7 @@ function prevDrillTable(bucket, list) {
       <tbody>${rows.map((x) => `<tr><td class="wrap">${taskCellLink(x.name, x.url)}</td><td class="num">${fmtDuration(x.minutes)}</td></tr>`).join('')}</tbody>
       <tfoot><tr><td>${rows.length} task${rows.length !== 1 ? 's' : ''}</td><td class="num">${fmtDuration(total)}</td></tr></tfoot></table>`;
   }
-  const today = startOfToday();
+  const today = new Date(state.prev ? state.prev.asOf : +startOfToday());
   const rows = list.slice().sort((a, b) => {
     const da = parseDate(a.due_at || a.due_on), db = parseDate(b.due_at || b.due_on);
     return (da ? +da : Infinity) - (db ? +db : Infinity);
@@ -1822,8 +1747,7 @@ function prevDrillTable(bucket, list) {
 }
 function openPrevDrill(key, bucket, pname) {
   if (!key || !bucket) return;
-  if (!state._prevDrill) state._prevDrill = buildPrevDrill();
-  const d = state._prevDrill.get(key) || { assigned: [], overdue: [], prev: [], d7: [], d30: [] };
+  const d = (state.prev && state.prev.drill && state.prev.drill[key]) || { assigned: [], overdue: [], prev: [], d7: [], d30: [] };
   const meta = PREV_BUCKETS[bucket] || PREV_BUCKETS.assigned;
   const list = d[bucket] || [];
   const count = meta.kind === 'time' ? new Set(list.map((x) => x.gid)).size : list.length;
@@ -1862,11 +1786,8 @@ function prevTeamTotalRow(t, label) {
 
 function renderPrev() {
   const body = $('#prev-body');
-  state._prevDrill = null; // rebuilt lazily on first cell click of this render
-  // Snapshot the tasks as of the chosen date (default today), then compute.
-  const viewTasks = asOfSnapshot(state.prev.tasks, state.prev.asOf);
-  state._prevView = { asOf: state.prev.asOf, tasks: viewTasks };
-  const res = Roster.computeRecords(viewTasks, state.prev.entriesByTask, state.prev.asOf);
+  // Records (and drill data) are computed server-side and arrive ready to use.
+  const res = state.prev.records;
 
   const sectionFor = (team) => {
     const rows = team.members;
@@ -1893,8 +1814,10 @@ function renderPrev() {
   const head = '<thead><tr>' + PREV_COLS.map((c, i) => `<th${i === 0 ? ' class="pr-firstcol"' : ' class="num"'}>${esc(c)}</th>`).join('') + '</tr></thead>';
   const asOf = fmtDate(state.prev.asOf);
   const prevLabel = new Date(res.prevDay.dateMs).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
-  const scanNote = state.prev.scanned != null ? ` · ${state.prev.scanned.toLocaleString()} tasks in window` : '';
-  const windowLabel = `${fmtDate(state.prev.asOf - PREV_WINDOW_DAYS * DAY)} – ${fmtDate(state.prev.asOf)}`;
+  const cov = state.prev.coverage || {};
+  const covNote = (cov.known && cov.cached < cov.known)
+    ? ` · <b>warming cache ${cov.cached}/${cov.known} projects…</b>`
+    : (state.prev.building ? ' · refreshing…' : '');
   const isToday = state.prev.asOf === +startOfToday();
   const asOfInputVal = toDateInput(state.prev.asOf);
   const todayInputVal = toDateInput(+startOfToday());
@@ -1904,7 +1827,7 @@ function renderPrev() {
       <div class="ov-head pr-head">
         <div class="pr-title">
           <h3>Team-wise work records</h3>
-          <span class="pr-asof">as of ${esc(asOf)} · 30-day window ${esc(windowLabel)} · prev. day ${esc(prevLabel)}${esc(scanNote)}${isToday ? '' : ' · <b>viewing a past date</b>'}</span>
+          <span class="pr-asof">as of ${esc(asOf)} · prev. day ${esc(prevLabel)}${covNote}${isToday ? '' : ' · <b>viewing a past date</b>'}</span>
         </div>
         <div class="ov-tools">
           <label class="pr-asof-pick" title="Show the data as it stood on this date">As of
@@ -2167,6 +2090,7 @@ function switchView(name) {
   $('#view-daily').hidden = name !== 'daily';
   $('#view-prev').hidden = name !== 'prev';
   $('#view-settings').hidden = name !== 'settings';
+  if (name !== 'prev' && _prevPoll) { clearTimeout(_prevPoll); _prevPoll = null; } // stop the warm-cache poller
   if (name === 'daily' && !state.daily.loaded) loadDailySheet(); // lazy first load
   if (name === 'prev' && !state.prev) loadPrevRecords();          // lazy first load
   if (name === 'settings') loadSettingsView();                    // always refresh

@@ -311,6 +311,24 @@ app.get('/api/cache-status', requireAuth, async (req, res) => {
   res.json(await snapshot.status(req.query.workspace));
 });
 
+// Previous Work Records (team-wise) computed SERVER-SIDE from the throttled
+// disk cache, as of an optional date (YYYY-MM-DD, default today). Returns the
+// per-team records + drill-down lists in one small payload — the browser does
+// zero per-task Asana calls, so this never triggers rate limits. Projects not
+// cached yet are warmed in the background; `coverage`/`building` tell the UI to
+// refresh as the cache fills.
+app.get('/api/work-records', requireAuth, async (req, res) => {
+  if (!ASANA_TOKEN) return res.status(500).json({ error: 'ASANA_TOKEN not configured in .env' });
+  res.set('Cache-Control', 'no-store');
+  const ws = req.query.workspace;
+  if (!ws) return res.status(400).json({ error: 'workspace required' });
+  let asOfMs;
+  const d = req.query.asOf ? new Date(String(req.query.asOf) + 'T00:00:00') : null;
+  if (d && !isNaN(d)) asOfMs = +d;
+  try { res.json(await snapshot.workRecords(ws, asOfMs)); }
+  catch (e) { res.status(502).json({ error: 'work-records failed', detail: String(e && e.message || e) }); }
+});
+
 // Developer-only: fetch EVERY project's tasks + time entries and SAVE them to
 // the server cache, so afterwards any user opens any report with zero waiting.
 // Fire-and-forget — it runs in the background; the dev page polls

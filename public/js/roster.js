@@ -175,15 +175,27 @@
   function blankStat(name, member) {
     return { name, member, team: member ? member.team : null, totalTasks: 0, overdue: 0, prevMin: 0, min7: 0, min30: 0 };
   }
-  function computeRecords(tasks, entriesByTask, asOfMs) {
+  // Trim a task / time entry to just what the drill-down UI needs, so the
+  // per-person task lists can travel from the server to the browser cheaply.
+  function taskRow(t) { return { gid: t.gid, name: t.name, permalink_url: t.permalink_url, due_on: t.due_on, due_at: t.due_at, completed: !!t.completed, actual_time_minutes: t.actual_time_minutes || 0 }; }
+  function timeRow(t, mins) { return { gid: t.gid, name: t.name, permalink_url: t.permalink_url, minutes: mins }; }
+
+  // opts.drill: also return per-person task lists for the drill-down, keyed by
+  // the same key as each row (so the UI can look them up without re-fetching).
+  function computeRecords(tasks, entriesByTask, asOfMs, opts) {
+    opts = opts || {};
+    const wantDrill = !!opts.drill;
     const asOf = new Date(asOfMs); asOf.setHours(0, 0, 0, 0);
     const todayMs = +asOf;
+    const end = todayMs + DAY; // include the whole as-of day
     const prevDay = previousWorkingDay(todayMs);
     const win7 = todayMs - 7 * DAY, win30 = todayMs - 30 * DAY;
     const getEntries = (gid) => (entriesByTask && (typeof entriesByTask.get === 'function' ? entriesByTask.get(gid) : entriesByTask[gid])) || [];
 
     const byEc = new Map();     // roster ec → stat
     const others = new Map();   // unmatched person → stat (keyed by email|name)
+    const drill = wantDrill ? new Map() : null;
+    const dslot = (key) => { let d = drill.get(key); if (!d) { d = { assigned: [], overdue: [], prev: [], d7: [], d30: [] }; drill.set(key, d); } return d; };
     const bump = (person, fn) => {
       const m = matchPerson(person);
       if (m) { let r = byEc.get(m.ec); if (!r) { r = blankStat(m.name, m); r.key = 'ec:' + m.ec; byEc.set(m.ec, r); } fn(r); return; }
@@ -193,16 +205,17 @@
     };
 
     (tasks || []).forEach((t) => {
+      // AS ON the as-of date: skip tasks not yet created then, and treat a task
+      // as open unless it was completed on/before that date.
+      if (t.created_at && +new Date(t.created_at) >= end) return;
+      const openThen = !(t.completed && t.completed_at && +new Date(t.completed_at) < end);
       const a = t.assignee;
-      if (a && (a.name || a.email || a.gid)) {
+      if (a && (a.name || a.email || a.gid) && openThen) {
         bump(a, (r) => {
-          // "Total open task as on date": count only tasks still open as of the
-          // as-of date (callers pass tasks whose `completed` already reflects
-          // that date). Overdue is the open subset past its due date.
-          if (!t.completed) {
-            r.totalTasks++;
-            const due = parseDate(t.due_at || t.due_on); if (due && +due < todayMs) r.overdue++;
-          }
+          r.totalTasks++;
+          const due = parseDate(t.due_at || t.due_on); const od = due && +due < todayMs;
+          if (od) r.overdue++;
+          if (wantDrill) { const d = dslot(r.key); d.assigned.push(taskRow(t)); if (od) d.overdue.push(taskRow(t)); }
         });
       }
       getEntries(t.gid).forEach((en) => {
@@ -210,9 +223,9 @@
         const mins = en.duration_minutes || 0; if (!mins) return;
         const ms = +d;
         bump(en.created_by, (r) => {
-          if (ms >= prevDay.start && ms < prevDay.end) r.prevMin += mins;
-          if (ms >= win7 && ms < todayMs) r.min7 += mins;
-          if (ms >= win30 && ms < todayMs) r.min30 += mins;
+          if (ms >= prevDay.start && ms < prevDay.end) { r.prevMin += mins; if (wantDrill) dslot(r.key).prev.push(timeRow(t, mins)); }
+          if (ms >= win7 && ms < todayMs) { r.min7 += mins; if (wantDrill) dslot(r.key).d7.push(timeRow(t, mins)); }
+          if (ms >= win30 && ms < todayMs) { r.min30 += mins; if (wantDrill) dslot(r.key).d30.push(timeRow(t, mins)); }
         });
       });
     });
@@ -228,7 +241,9 @@
       .filter((r) => r.totalTasks || r.overdue || r.min30 || r.min7 || r.prevMin)
       .sort((a, b) => b.min30 - a.min30 || a.name.localeCompare(b.name));
 
-    return { asOfMs: todayMs, prevDay, teams, others: otherRows };
+    const result = { asOfMs: todayMs, prevDay, teams, others: otherRows };
+    if (wantDrill) result.drill = Object.fromEntries(drill);
+    return result;
   }
   function totalsOf(rows) {
     return rows.reduce((s, r) => ({

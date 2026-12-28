@@ -407,9 +407,11 @@ function createSnapshot(opts = {}) {
     try { return (await fsp.readdir(DATA_DIR, { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name); }
     catch { return []; }
   }
-  async function computeWorkRecords(wsArg) {
+  // Pull the cached tasks + time entries for a workspace (or all) off disk,
+  // de-duping tasks that appear in several project files.
+  async function aggregate(wsArg) {
     const wss = wsArg ? [wsArg] : await listCachedWorkspaces();
-    const taskById = new Map(), entriesByTask = {}; // dedupe: a task can live in several project files
+    const taskById = new Map(), entriesByTask = {};
     for (const ws of wss) {
       for (const gid of await listCachedGids(ws)) {
         const rec = await readRec(ws, gid);
@@ -418,8 +420,36 @@ function createSnapshot(opts = {}) {
         Object.assign(entriesByTask, rec.entries || {});
       }
     }
-    const d = new Date(); d.setHours(0, 0, 0, 0);
-    return Roster.computeRecords([...taskById.values()], entriesByTask, +d);
+    return { tasks: [...taskById.values()], entriesByTask };
+  }
+
+  function startOfDay(ms) { const d = ms != null ? new Date(ms) : new Date(); d.setHours(0, 0, 0, 0); return +d; }
+
+  // Used by the scheduled email (as of today). Keeps its old signature.
+  async function computeWorkRecords(wsArg, asOfMs, opts) {
+    const { tasks, entriesByTask } = await aggregate(wsArg);
+    return Roster.computeRecords(tasks, entriesByTask, startOfDay(asOfMs), opts || {});
+  }
+
+  // Used by the dashboard's Previous Work Records tab: the full computed
+  // records + drill data for one workspace, as of a given date, plus a
+  // coverage note so the UI can show "still warming" and refresh.
+  async function workRecords(ws, asOfMs) {
+    const records = await computeWorkRecords(ws, asOfMs, { drill: true });
+    const cov = await ensureCoverage(ws); // warm anything not cached yet
+    return { records, coverage: cov, building: building || warming, day: istCacheDay() };
+  }
+
+  // Make sure every project in the workspace is (being) cached, so coverage
+  // grows toward complete from normal use. Returns cached/known counts.
+  async function ensureCoverage(ws) {
+    if (!token || !ws) return { cached: 0, known: null, missing: 0 };
+    await ensureWsMeta(ws).catch(() => {});
+    const meta = wsMeta.get(ws);
+    const cached = new Set(await listCachedGids(ws));
+    const missing = (meta ? meta.allGids : []).filter((g) => !cached.has(String(g)));
+    if (missing.length) warmInBackground(ws, missing);
+    return { cached: cached.size, known: meta ? meta.allGids.length : null, missing: missing.length };
   }
 
   async function status(ws) {
@@ -433,7 +463,7 @@ function createSnapshot(opts = {}) {
     };
   }
 
-  return { ensureScope, refreshAll, purgeAll, stop, status, computeWorkRecords, isBuilding: () => building, lastError: () => lastError, istCacheDay, since: () => SINCE_FLOOR };
+  return { ensureScope, refreshAll, purgeAll, stop, status, computeWorkRecords, workRecords, ensureCoverage, isBuilding: () => building, lastError: () => lastError, istCacheDay, since: () => SINCE_FLOOR };
 }
 
 module.exports = { createSnapshot, istCacheDay };
