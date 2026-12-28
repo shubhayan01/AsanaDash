@@ -43,7 +43,7 @@ const DAY = 86400000;
 // project, then stripped from the stored task to save space.
 const TASK_FIELDS = [
   'name', 'completed', 'completed_at', 'created_at', 'due_on', 'due_at',
-  'assignee.name', 'assignee.gid', 'permalink_url', 'actual_time_minutes',
+  'assignee.name', 'assignee.gid', 'assignee.email', 'permalink_url', 'actual_time_minutes',
   'memberships.section.name', 'memberships.project.gid',
   'custom_fields.name', 'custom_fields.gid', 'custom_fields.display_value',
   'custom_fields.number_value', 'custom_fields.text_value',
@@ -246,7 +246,7 @@ function createSnapshot(opts = {}) {
     await mapPool(timed, CONCURRENCY, async (t) => {
       if (aborted) return; // stop() / purge asked us to bail
       try {
-        const res = await asanaGet(`tasks/${t.gid}/time_tracking_entries?opt_fields=duration_minutes,entered_on,created_by.name`);
+        const res = await asanaGet(`tasks/${t.gid}/time_tracking_entries?opt_fields=duration_minutes,entered_on,created_by.name,created_by.email,created_by.gid`);
         // Keep only time logged on/after the floor date (YYYY-MM-DD compares
         // lexicographically) — smaller payload + "actual time tracked" is the
         // time logged from Jan 2026 onward, not a task's whole history.
@@ -394,6 +394,34 @@ function createSnapshot(opts = {}) {
     return true;
   }
 
+  /* ── Team work-records for the scheduled manager email ────────────
+   * Reads the already-cached tasks + time entries off disk (no extra Asana
+   * load) and runs the SHARED roster engine, so the email numbers match the
+   * Previous Work Records tab exactly. Totals & overdue are till date; hours
+   * are split prev-day / 7 / 30 days. asOf is the server's local start-of-today
+   * — run the server with TZ=Asia/Kolkata so the day boundary is IST. */
+  const Roster = require('./public/js/roster.js');
+  async function listCachedWorkspaces() {
+    if (wsMeta.size) return [...wsMeta.keys()];
+    if (!diskOk) return [...new Set([...memStore.keys()].map((k) => k.slice(0, k.indexOf(':'))))];
+    try { return (await fsp.readdir(DATA_DIR, { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name); }
+    catch { return []; }
+  }
+  async function computeWorkRecords(wsArg) {
+    const wss = wsArg ? [wsArg] : await listCachedWorkspaces();
+    const taskById = new Map(), entriesByTask = {}; // dedupe: a task can live in several project files
+    for (const ws of wss) {
+      for (const gid of await listCachedGids(ws)) {
+        const rec = await readRec(ws, gid);
+        if (!rec) continue;
+        (rec.tasks || []).forEach((t) => { if (!taskById.has(t.gid)) taskById.set(t.gid, t); });
+        Object.assign(entriesByTask, rec.entries || {});
+      }
+    }
+    const d = new Date(); d.setHours(0, 0, 0, 0);
+    return Roster.computeRecords([...taskById.values()], entriesByTask, +d);
+  }
+
   async function status(ws) {
     let cachedProjects = 0;
     try { cachedProjects = ws ? (await listCachedGids(ws)).length : 0; } catch { /* ignore */ }
@@ -405,7 +433,7 @@ function createSnapshot(opts = {}) {
     };
   }
 
-  return { ensureScope, refreshAll, purgeAll, stop, status, isBuilding: () => building, lastError: () => lastError, istCacheDay, since: () => SINCE_FLOOR };
+  return { ensureScope, refreshAll, purgeAll, stop, status, computeWorkRecords, isBuilding: () => building, lastError: () => lastError, istCacheDay, since: () => SINCE_FLOOR };
 }
 
 module.exports = { createSnapshot, istCacheDay };

@@ -67,12 +67,27 @@
       <p class="dev-status" id="status"></p>
       <p class="dev-note" id="note"></p>
 
+      <div style="margin-top:22px;padding-top:18px;border-top:1px solid var(--border-soft)">
+        <label for="mail-team" style="font-size:11px;color:var(--text-faint);text-transform:uppercase;letter-spacing:.06em;font-weight:600;display:block;margin-bottom:5px">Manager email</label>
+        <p class="dev-note" style="margin-top:0">Each manager is emailed their own team's work records automatically (default 9:30 AM IST). Send one now to test — set <code>MAIL_TEST_TO</code> in .env first so it goes to you, not the real managers.</p>
+        <div class="dev-row" style="margin-bottom:10px">
+          <div>
+            <select id="mail-team" class="dev-select">
+              <option value="">All teams</option>
+            </select>
+          </div>
+          <button id="mail-btn" class="dev-btn" style="width:auto;flex:1">✉  Send report email now</button>
+        </div>
+        <p class="dev-status" id="mail-status"></p>
+      </div>
+
       <div class="dev-foot">
         <a href="/">Open the dashboard →</a>
         <button id="logout" class="link-btn">Log out</button>
       </div>
     </main>
   </div>
+  <script src="/js/roster.js"></script>
   <script src="/js/dev.js"></script>
 </body>
 </html>

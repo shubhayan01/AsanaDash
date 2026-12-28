@@ -54,9 +54,18 @@ async function boot() {
     setStatus('Could not load workspaces: ' + e.message, true);
   }
 
+  // Populate the manager-email team picker from the shared roster.
+  const mailTeam = $('#mail-team');
+  if (mailTeam && window.Roster) {
+    mailTeam.innerHTML = '<option value="">All teams</option>' +
+      Roster.TEAMS.map((t) => `<option value="${t.key}">${escapeHtml(t.label)}${t.managerEmail ? ' → ' + escapeHtml(t.managerEmail) : ''}</option>`).join('');
+  }
+
   wsSel.addEventListener('change', () => refreshStatus());
   btn.addEventListener('click', startFetch);
   purgeBtn.addEventListener('click', startPurge);
+  const mailBtn = $('#mail-btn');
+  if (mailBtn) mailBtn.addEventListener('click', sendReports);
   $('#logout').addEventListener('click', async () => { await fetch('/api/logout', { method: 'POST' }); location.href = '/login.html'; });
 
   await refreshStatus();
@@ -89,6 +98,23 @@ async function startPurge() {
     return;
   }
   startPolling();
+}
+
+async function sendReports() {
+  const mailBtn = $('#mail-btn'); const ms = $('#mail-status');
+  const team = $('#mail-team') ? $('#mail-team').value : '';
+  const who = team ? `the ${team} team` : 'all teams';
+  if (!confirm(`Send the work-records email for ${who} now?\n\nIf MAIL_TEST_TO is set in .env it goes to you; otherwise it goes to the real manager(s).`)) return;
+  mailBtn.disabled = true; ms.classList.remove('err'); ms.textContent = 'Sending…';
+  try {
+    const r = await apiJson('/api/send-reports', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(team ? { team } : {}) });
+    const ok = (r.results || []).filter((x) => x.ok).length;
+    const fail = (r.results || []).filter((x) => !x.ok);
+    ms.textContent = `Sent ${r.sent || 0} email(s)${r.testMode ? ' (TEST mode → your test inbox)' : ''}.` + (fail.length ? ' Skipped: ' + fail.map((x) => x.team + ' (' + x.error + ')').join(', ') : '');
+    ms.classList.toggle('err', (r.sent || 0) === 0);
+  } catch (e) {
+    ms.textContent = 'Could not send: ' + e.message; ms.classList.add('err');
+  } finally { mailBtn.disabled = false; }
 }
 
 function startPolling() {

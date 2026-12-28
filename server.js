@@ -19,6 +19,7 @@ const express = require('express');
 const session = require('express-session');
 const cron = require('node-cron');
 const { createSnapshot } = require('./snapshot');
+const { createMailer } = require('./mailer');
 
 const app = express();
 
@@ -39,6 +40,9 @@ const DEV_PASS = process.env.DEV_PASS || '';
 // Only fetch/store Asana data touched on/after this date (default: Jan 2026 →
 // now). Keeps the cache small and recent instead of the full years-deep history.
 const FETCH_SINCE = process.env.FETCH_SINCE || '2026-01-01';
+// When the scheduled manager email goes out (cron, Asia/Kolkata tz). Default:
+// 9:30 AM IST, after the nightly 12 AM cache refresh has had time to finish.
+const MAIL_CRON = process.env.MAIL_CRON || '30 9 * * *';
 
 const ASANA_BASE = 'https://app.asana.com/api/1.0';
 const GROQ_BASE = 'https://api.groq.com/openai/v1';
@@ -104,12 +108,31 @@ function ensureFreshDay() {
  */
 const snapshot = createSnapshot({ token: ASANA_TOKEN, since: FETCH_SINCE });
 
+// Scheduled manager email — reads the (freshly refreshed) cache and mails each
+// manager their own team's work records. Sends nothing unless SMTP is set up.
+const mailer = createMailer();
+
+async function runScheduledEmail(reason) {
+  if (!mailer.configured()) return;
+  try {
+    const records = await snapshot.computeWorkRecords();
+    const out = await mailer.sendTeamReports(records);
+    console.log(`  ✉  Manager email (${reason}): sent ${out.sent}${out.testMode ? ' [TEST mode]' : ''}.`);
+    out.results.filter((r) => !r.ok).forEach((r) => console.log(`     ⚠  ${r.team}: ${r.error}`));
+  } catch (e) {
+    console.log(`  ⚠  Manager email failed: ${String(e)}`);
+  }
+}
+
 // Every night at 12:00 AM IST: drop the thin URL-passthrough cache AND refresh
 // the pre-loaded snapshot, so the morning starts from fresh Asana data.
 cron.schedule('0 0 * * *', () => {
   purgeCache('daily 12:00 AM IST refresh');
   snapshot.refreshAll();
 }, { timezone: 'Asia/Kolkata' });
+
+// Scheduled manager email (default 9:30 AM IST, after the cache has refreshed).
+cron.schedule(MAIL_CRON, () => runScheduledEmail('scheduled'), { timezone: 'Asia/Kolkata' });
 
 /* ─── Helpers ───────────────────────────────────────────────── */
 
@@ -302,6 +325,29 @@ app.post('/api/purge-cache', requireDev, async (req, res) => {
   }
 });
 
+// Developer-only: send the manager email right now (for testing the schedule).
+// Set MAIL_TEST_TO in .env first so it goes to you, not the real managers.
+// Optional body { team: "content" } sends just one team. Returns the per-team
+// result so you can see exactly what was sent / why something was skipped.
+app.post('/api/send-reports', requireDev, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!mailer.configured()) return res.status(400).json({ error: 'SMTP not configured — set SMTP_HOST/SMTP_USER/SMTP_PASS in .env' });
+  try {
+    const records = await snapshot.computeWorkRecords();
+    const onlyTeam = req.body && req.body.team ? String(req.body.team) : undefined;
+    const out = await mailer.sendTeamReports(records, { onlyTeam });
+    res.json(out);
+  } catch (e) {
+    res.status(502).json({ error: 'send failed', detail: String(e) });
+  }
+});
+
+// Developer-only: verify the SMTP connection without sending anything.
+app.get('/api/mail-status', requireDev, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({ configured: mailer.configured(), ...(mailer.configured() ? await mailer.verify() : {}) });
+});
+
 /* ─── Groq proxy ────────────────────────────────────────────── */
 
 // List the models actually available to this API key ("check first").
@@ -336,8 +382,10 @@ app.listen(PORT, () => {
   // Warm the pre-loaded snapshot in the background so it's ready soon after boot
   // (e.g. after a redeploy). Does not block the server from accepting requests;
   // the frontend falls back to live fetch until this finishes.
-  if (ASANA_TOKEN) { console.log('  📸 Warming snapshot in the background…\n'); snapshot.refreshAll(); }
-  else console.log('');
+  if (ASANA_TOKEN) { console.log('  📸 Warming snapshot in the background…'); snapshot.refreshAll(); }
+  console.log(mailer.configured()
+    ? `  ✉  Manager email ON — schedule "${MAIL_CRON}" IST${process.env.MAIL_TEST_TO ? ` · TEST mode → ${process.env.MAIL_TEST_TO}` : ''}.\n`
+    : '  ✉  Manager email OFF — set SMTP_HOST/SMTP_USER/SMTP_PASS in .env to enable.\n');
   if (!ASANA_TOKEN || !GROQ_API_KEY || !ADMIN_PASS) {
     console.log('  ⚠  Missing config. Copy .env.example to .env and fill in:');
     if (!ADMIN_PASS) console.log('     - ADMIN_PASS');

@@ -20,6 +20,9 @@ const state = {
   charts: {}, ai: { model: null },
   snapshot: { ready: false }, // server-side pre-loaded data for the current workspace
   panel: null, // memoised { sig, entries, rendered:Set } so tab-toggling is instant
+  daily: { loaded: false, people: [], dates: [], target: 12000, sheetName: '' }, // Daily Target sheet
+  prev: null,                                    // Previous Work Records: { scope, builtAt, asOf }
+  prevFilter: { search: '', team: 'all' },       // search text + team dropdown for that tab
 };
 
 const settings = (() => { try { return { theme: 'dark', accent: '#6d5efc', fieldMap: {}, ...JSON.parse(localStorage.getItem('asanaDash.v4') || '{}') }; } catch { return { theme: 'dark', accent: '#6d5efc', fieldMap: {} }; } })();
@@ -753,15 +756,45 @@ function renderOverview(panel, entries) {
 
   panel.innerHTML =
     `<div class="summary-hero">${sentence}</div>
-     <div class="card" id="sum-projects" style="margin-bottom:18px"><div class="ov-head"><h3>📁 By project</h3><div class="ov-tools"><input class="input ov-search" placeholder="🔍 Find a project…"><button class="export-btn" id="ov-proj-csv">⬇ Excel/CSV</button></div></div>${richTable(byProject, 'Project', showTime)}</div>
-     <div class="card" id="sum-people"><div class="ov-head"><h3>👥 By person <span class="muted">· time credited to who logged it</span></h3><div class="ov-tools"><input class="input ov-search" placeholder="🔍 Find a person…"><button class="export-btn" id="ov-emp-csv">⬇ Excel/CSV</button></div></div>${richTable(byPerson, 'Person', showTime)}</div>`;
+     <div class="card" id="sum-projects" style="margin-bottom:18px"><div class="ov-head"><h3>📁 By project <span class="muted">· click a row to drill in</span></h3><div class="ov-tools"><input class="input ov-search" placeholder="🔍 Find a project…"><button class="export-btn" id="ov-proj-csv">⬇ Excel/CSV</button></div></div>${drillList(byProject, 'project', showTime)}</div>
+     <div class="card" id="sum-people"><div class="ov-head"><h3>👥 By person <span class="muted">· time credited to who logged it · click to drill in</span></h3><div class="ov-tools"><input class="input ov-search" placeholder="🔍 Find a person…"><button class="export-btn" id="ov-emp-csv">⬇ Excel/CSV</button></div></div>${drillList(byPerson, 'person', showTime)}</div>`;
   $('#ov-proj-csv').addEventListener('click', () => exportRich(byProject, 'Project', showTime));
   $('#ov-emp-csv').addEventListener('click', () => exportRich(byPerson, 'Person', showTime));
+  // Lazy drill-down: fill each row's body (who worked / their tasks) on first open.
+  wireDrill($('#sum-projects'), (key) => projectBody(fe, key, !showTime));
+  wireDrill($('#sum-people'), (key) => personBody(fe, key, !showTime));
   // Live row filter — hide non-matching rows without re-rendering (keeps focus).
   panel.querySelectorAll('.ov-search').forEach((inp) => inp.addEventListener('input', () => {
     const card = inp.closest('.card'), q = inp.value.trim().toLowerCase();
-    card.querySelectorAll('tbody tr').forEach((tr) => { const c = tr.querySelector('td'); tr.hidden = !!q && !((c && c.textContent) || '').toLowerCase().includes(q); });
+    card.querySelectorAll('.detail-row').forEach((row) => { const n = row.querySelector('.detail-name'); row.hidden = !!q && !((n && n.textContent) || '').toLowerCase().includes(q); });
   }));
+}
+
+/* A clickable accordion list from entryAgg rows. Each header shows the name and
+   its key numbers; clicking it reveals a lazily-built detail body. Used by the
+   Overview (By project / By person) so every number can be drilled into. */
+function drillList(rows, kind, showTime) {
+  if (!rows.length) return '<p class="empty">No data for this selection.</p>';
+  return `<div class="drill">${rows.map((r) => {
+    const bits = [];
+    if (showTime) bits.push(fmtDuration(r.minutes));
+    bits.push(`${r.assigned} task${r.assigned !== 1 ? 's' : ''}`);
+    if (r.done) bits.push(`${r.done} done`);
+    if (r.overdue) bits.push(`<span style="color:var(--danger)">${r.overdue} incomplete</span>`);
+    const icon = kind === 'project' ? '<span class="proj-dot">📁</span>' : `<span class="mini-avatar">${esc(initials(r.name))}</span>`;
+    return `<div class="detail-row" data-key="${esc(r.key)}"><div class="detail-head">${icon}<span class="detail-name">${esc(r.name)}</span><span class="detail-meta">${bits.join(' · ')}</span><span class="chev">▾</span></div><div class="detail-body"></div></div>`;
+  }).join('')}</div>`;
+}
+// Toggle open/closed and fill the body once, on first open, via bodyFn(key).
+function wireDrill(root, bodyFn) {
+  if (!root) return;
+  root.querySelectorAll('.detail-row').forEach((row) => {
+    const head = row.querySelector('.detail-head'), body = row.querySelector('.detail-body');
+    head.addEventListener('click', () => {
+      const open = row.classList.toggle('open');
+      if (open && !body.dataset.filled) { body.innerHTML = bodyFn(row.dataset.key); body.dataset.filled = '1'; }
+    });
+  });
 }
 
 /* ─── Content report (editorial teams only) ─────────────────
@@ -860,76 +893,90 @@ function contentQualityCell(row) {
   if (row.qNum != null) return String(Math.round(row.qNum * 10) / 10);
   return row.qLbl ? esc(row.qLbl) : '—';
 }
-// One role report (Writer or Editor) — a per-task table with that role's name,
-// word count, time and quality, plus a hero summary, live search and CSV.
-function roleReport(role, roleLabel, rows, showTime, idPrefix) {
-  rows.sort((a, b) => b.minutes - a.minutes || b.words - a.words);
-  const totalWords = rows.reduce((s, r) => s + (r.words || 0), 0);
-  const totalMin = rows.reduce((s, r) => s + (r.minutes || 0), 0);
-  const qVals = rows.filter((r) => r.qNum != null).map((r) => r.qNum);
-  const avgQ = qVals.length ? Math.round((qVals.reduce((s, v) => s + v, 0) / qVals.length) * 10) / 10 : null;
-  const showWords = totalWords > 0;
-  const showQuality = rows.some((r) => r.qNum != null || r.qLbl);
-  const num = (n) => n ? Math.round(n).toLocaleString() : '—';
-  const hero = `<b>${rows.length}</b> task${rows.length !== 1 ? 's' : ''}` +
-    (showWords ? ` · <b>${totalWords.toLocaleString()}</b> words` : '') +
-    (showTime ? ` · <b>${fmtDuration(totalMin)}</b>` : '') +
-    (avgQ != null ? ` · <b>${avgQ}</b> avg quality` : '') + '.';
-  const th = `<th>Task</th><th>Project</th><th>${esc(roleLabel)}</th>` +
-    (showWords ? '<th class="num">Word count</th>' : '') +
-    (showTime ? '<th class="num">Actual time</th>' : '') +
-    (showQuality ? '<th class="num">Quality</th>' : '');
-  const body = rows.length ? rows.map((r) => `<tr>
-      <td class="wrap">${esc(r.task)}</td>
-      <td>${esc(r.project) || '—'}</td>
-      <td>${r.name ? esc(r.name) : '—'}</td>
-      ${showWords ? `<td class="num">${num(r.words)}</td>` : ''}
-      ${showTime ? `<td class="num">${r.minutes ? fmtDuration(r.minutes) : '—'}</td>` : ''}
-      ${showQuality ? `<td class="num">${contentQualityCell(r)}</td>` : ''}
-    </tr>`).join('') : `<tr><td colspan="6" class="empty">No ${roleLabel.toLowerCase()} data in this selection.</td></tr>`;
-  const icon = role === 'writer' ? '✍️' : '📝';
-  return `<div class="card" style="margin-bottom:22px">
-     <div class="ov-head"><h3>${icon} ${esc(roleLabel)} report <span class="muted" style="font-weight:400">· ${hero}</span></h3>
-       <div class="ov-tools"><input class="input ov-search" placeholder="🔍 Find…"><button class="export-btn" id="${idPrefix}-csv">⬇ Excel/CSV</button></div></div>
-     <div class="table-wrap card-scroll"><table class="data"><thead><tr>${th}</tr></thead><tbody>${body}</tbody></table></div>
-   </div>`;
+// Aggregate the per-task content rows into one row PER PERSON (writer/editor):
+// name, total word count, total actual time — the three fields the report shows.
+// Each person keeps their tasks so a click can drill into the detail.
+function aggRole(map, name, row) {
+  if (!name && !(row.words > 0)) return;
+  const key = name || '(unassigned)';
+  let r = map.get(key);
+  if (!r) { r = { name: key, words: 0, minutes: 0, q: [], tasks: [] }; map.set(key, r); }
+  r.words += row.words || 0; r.minutes += row.minutes || 0;
+  if (row.qNum != null) r.q.push(row.qNum);
+  r.tasks.push(row);
 }
 function renderContent(panel) {
   const { tasks, timeFn, showTime } = buildTaskScope();
   const specs = resolveFieldSpecs(state.report.tasks);
-  const writerRows = [], editorRows = [];
+  const wMap = new Map(), eMap = new Map();
   tasks.forEach((t) => {
     const c = contentFields(t, specs);
     const base = { task: t.name || '(untitled)', project: t._projectName || '', minutes: timeFn(t) };
     if (c.writer || c.writerWords > 0 || c.writerQ != null || c.writerQLbl)
-      writerRows.push({ ...base, name: c.writer, words: c.writerWords, qNum: c.writerQ, qLbl: c.writerQLbl });
+      aggRole(wMap, c.writer, { ...base, words: c.writerWords, qNum: c.writerQ, qLbl: c.writerQLbl });
     if (c.editor || c.editorWords > 0 || c.editorQ != null || c.editorQLbl)
-      editorRows.push({ ...base, name: c.editor, words: c.editorWords, qNum: c.editorQ, qLbl: c.editorQLbl });
+      aggRole(eMap, c.editor, { ...base, words: c.editorWords, qNum: c.editorQ, qLbl: c.editorQLbl });
   });
+  const writers = [...wMap.values()], editors = [...eMap.values()];
 
   panel.innerHTML =
-    roleReport('writer', 'Writer', writerRows, showTime, 'writer') +
-    roleReport('editor', 'Editor', editorRows, showTime, 'editor');
-  $('#writer-csv').addEventListener('click', () => exportContent(writerRows, 'Writer', showTime));
-  $('#editor-csv').addEventListener('click', () => exportContent(editorRows, 'Editor', showTime));
+    roleAgg('writer', 'Writer', writers, showTime) +
+    roleAgg('editor', 'Editor', editors, showTime);
+  $('#writer-csv').addEventListener('click', () => exportRoleAgg(writers, 'Writer', showTime));
+  $('#editor-csv').addEventListener('click', () => exportRoleAgg(editors, 'Editor', showTime));
+  // Click a person to reveal their per-task detail (built once, on first open).
+  wireDrill($('#role-writer'), (key) => roleTaskTable(writers.find((r) => r.name === key), showTime));
+  wireDrill($('#role-editor'), (key) => roleTaskTable(editors.find((r) => r.name === key), showTime));
   // Each card's search filters only its own rows.
   panel.querySelectorAll('.ov-search').forEach((inp) => inp.addEventListener('input', () => {
     const card = inp.closest('.card'), q = inp.value.trim().toLowerCase();
-    card.querySelectorAll('tbody tr').forEach((tr) => { tr.hidden = !!q && !(tr.textContent || '').toLowerCase().includes(q); });
+    card.querySelectorAll('.detail-row').forEach((row) => { const n = row.querySelector('.detail-name'); row.hidden = !!q && !((n && n.textContent) || '').toLowerCase().includes(q); });
   }));
 }
-function exportContent(rows, roleLabel, showTime) {
-  const showWords = rows.some((r) => r.words > 0);
-  const showQuality = rows.some((r) => r.qNum != null || r.qLbl);
-  const header = ['Task', 'Project', roleLabel];
-  if (showWords) header.push('Word count');
-  if (showTime) header.push('Time (minutes)', 'Time');
-  if (showQuality) header.push('Quality');
-  downloadCsv(`asana-${roleLabel.toLowerCase()}-report-${Date.now()}.csv`, header, rows.map((r) => {
-    const row = [r.task, r.project, r.name || ''];
-    if (showWords) row.push(Math.round(r.words) || 0);
-    if (showTime) row.push(Math.round(r.minutes) || 0, r.minutes ? fmtDuration(r.minutes) : '');
-    if (showQuality) row.push(r.qNum != null ? Math.round(r.qNum * 10) / 10 : (r.qLbl || ''));
+// One role card (Writer / Editor): a clickable accordion of people, each header
+// showing the three fields — Name · Word count · Actual time.
+function roleAgg(role, roleLabel, rows, showTime) {
+  rows.sort((a, b) => b.words - a.words || b.minutes - a.minutes);
+  const totalWords = rows.reduce((s, r) => s + (r.words || 0), 0);
+  const totalMin = rows.reduce((s, r) => s + (r.minutes || 0), 0);
+  const hero = `<b>${rows.length}</b> ${roleLabel.toLowerCase()}${rows.length !== 1 ? 's' : ''}` +
+    (totalWords > 0 ? ` · <b>${totalWords.toLocaleString()}</b> words` : '') +
+    (showTime ? ` · <b>${fmtDuration(totalMin)}</b>` : '') + '.';
+  const icon = role === 'writer' ? '✍️' : '📝';
+  const list = rows.length ? `<div class="drill">${rows.map((r) => {
+    const meta = `<span class="rm-wc">${(r.words || 0).toLocaleString()} words</span>` + (showTime ? `<span class="rm-time">${fmtDuration(r.minutes)}</span>` : '');
+    return `<div class="detail-row" data-key="${esc(r.name)}"><div class="detail-head"><span class="mini-avatar">${esc(initials(r.name))}</span><span class="detail-name">${esc(r.name)}</span><span class="detail-meta role-meta">${meta}</span><span class="chev">▾</span></div><div class="detail-body"></div></div>`;
+  }).join('')}</div>` : '<p class="empty">No ' + roleLabel.toLowerCase() + ' data in this selection.</p>';
+  return `<div class="card" id="role-${role}" style="margin-bottom:22px">
+     <div class="ov-head"><h3>${icon} ${esc(roleLabel)} <span class="muted" style="font-weight:400">· ${hero}</span></h3>
+       <div class="ov-tools"><input class="input ov-search" placeholder="🔍 Find…"><button class="export-btn" id="${role}-csv">⬇ Excel/CSV</button></div></div>
+     <div class="role-cols muted"><span>Name</span><span class="rm-wc">Word count</span>${showTime ? '<span class="rm-time">Actual time</span>' : ''}</div>
+     ${list}
+   </div>`;
+}
+// The per-task detail shown when a writer/editor row is expanded.
+function roleTaskTable(r, showTime) {
+  if (!r || !r.tasks.length) return '<div class="muted">No tasks.</div>';
+  const rows = r.tasks.slice().sort((a, b) => (b.words || 0) - (a.words || 0) || (b.minutes || 0) - (a.minutes || 0));
+  const showQ = rows.some((x) => x.qNum != null || x.qLbl);
+  const th = `<th>Task</th><th>Project</th><th class="num">Word count</th>${showTime ? '<th class="num">Actual time</th>' : ''}${showQ ? '<th class="num">Quality</th>' : ''}`;
+  const body = rows.map((x) => `<tr>
+      <td class="wrap">${esc(x.task)}</td>
+      <td>${esc(x.project) || '—'}</td>
+      <td class="num">${x.words ? Math.round(x.words).toLocaleString() : '—'}</td>
+      ${showTime ? `<td class="num">${x.minutes ? fmtDuration(x.minutes) : '—'}</td>` : ''}
+      ${showQ ? `<td class="num">${contentQualityCell(x)}</td>` : ''}
+    </tr>`).join('');
+  return `<div class="table-wrap card-scroll" style="margin-top:6px"><table class="data"><thead><tr>${th}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+function exportRoleAgg(rows, roleLabel, showTime) {
+  const header = [roleLabel, 'Word count'];
+  if (showTime) header.push('Actual time (minutes)', 'Actual time');
+  header.push('Tasks');
+  downloadCsv(`asana-${roleLabel.toLowerCase()}-summary-${Date.now()}.csv`, header, rows.map((r) => {
+    const row = [r.name, Math.round(r.words) || 0];
+    if (showTime) row.push(Math.round(r.minutes) || 0, fmtDuration(r.minutes));
+    row.push(r.tasks.length);
     return row;
   }));
 }
@@ -1336,8 +1383,555 @@ function matrixByDims(entries, spec) {
 }
 const cap = (s) => s ? s[0].toUpperCase() + s.slice(1) : s;
 
+/* ═══════════════════════════════════════════════════════════
+   DAILY TARGET (content team) — driven by the day-wise WC sheet.
+   Each person's daily output is converted to editing-equivalent
+   words via the "calc" and compared to the daily target (12,000).
+     calc = Edit×1 + On-page×1.5 + Off-page÷3×1.5 + Review÷4
+            + Additional-hours×1,500
+   Layout: rows = people, columns = days. Every cell is clickable
+   to reveal that day's breakdown and the calc that produced it.
+   ═══════════════════════════════════════════════════════════ */
+const DAILY_SHEET_URL = '/data/day-wise-wc.csv';
+// The "calc": convert a day's raw work into editing-equivalent words.
+function dailyCalc(b) {
+  return (b.edit || 0) * 1 + (b.onpage || 0) * 1.5 + ((b.offpage || 0) / 3) * 1.5 + (b.review || 0) / 4 + (b.additional || 0) * 1500;
+}
+// Minimal CSV parser: handles quoted fields, embedded commas and newlines, CRLF.
+function parseCsv(text) {
+  const rows = []; let row = [], field = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) {
+      if (c === '"') { if (text[i + 1] === '"') { field += '"'; i++; } else q = false; }
+      else field += c;
+    } else if (c === '"') q = true;
+    else if (c === ',') { row.push(field); field = ''; }
+    else if (c === '\n') { row.push(field); rows.push(row); row = []; field = ''; }
+    else if (c === '\r') { /* skip */ }
+    else field += c;
+  }
+  if (field !== '' || row.length) { row.push(field); rows.push(row); }
+  return rows;
+}
+// Month-aware date parsing. The day-wise WC sheet was previously hard-coded to
+// "September", so any other month's sheet parsed to nothing. These helpers
+// recognise ANY month name (full or 3-letter), and build an ORDER key
+// (month×31 + day) so columns sort correctly even across a month boundary.
+const MONTH_RE = '(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
+const dayNumRe = new RegExp('(\\d+)\\s*(?:st|nd|rd|th)?\\s*' + MONTH_RE, 'i');
+const MONTH3 = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+function monthOrd(monStr) { const k = String(monStr || '').slice(0, 3).toLowerCase(); return MONTH3[k] != null ? MONTH3[k] : 0; }
+function dayOrdOf(dayNum, monStr) { return monthOrd(monStr) * 31 + (+dayNum || 0); }
+function shortDayLabel(text) {
+  const m = String(text || '').match(dayNumRe);
+  if (!m) return String(text || '').trim();
+  const mon = m[2].slice(0, 3);
+  return (+m[1]) + ' ' + mon.charAt(0).toUpperCase() + mon.slice(1);
+}
+function dailyNum(v) {
+  if (v == null) return null;
+  const s = String(v).trim();
+  if (!s || /leave|off|absent|holiday|na\b/i.test(s)) return null;
+  const n = parseFloat(s.replace(/,/g, '').replace(/[^0-9.\-]/g, ''));
+  return isNaN(n) ? null : n;
+}
+// Turn the two header rows into an ordered list of day columns. A day is either
+// a single "N September" total column, or a 7-column breakdown block whose date
+// sits in the top (date) row above its "Edit" column.
+function dailyColumns(dateRow, headRow) {
+  const cols = [];
+  let i = 1;
+  while (i < headRow.length) {
+    const h = (headRow[i] || '').trim().toLowerCase();
+    if (h === 'edit') { // start of a 7-col breakdown block
+      const dcell = (dateRow[i] || '').trim();
+      const m = dcell.match(dayNumRe);
+      if (m) cols.push({ kind: 'block', ord: dayOrdOf(m[1], m[2]), label: dcell, start: i });
+      // else: the leading summary block (date row says e.g. "September 2026") — skip
+      i += 7; continue;
+    }
+    const m = (headRow[i] || '').match(dayNumRe);
+    if (m) { cols.push({ kind: 'day', ord: dayOrdOf(m[1], m[2]), label: (headRow[i] || '').trim(), idx: i }); i++; continue; }
+    i++;
+  }
+  return cols.sort((a, b) => a.ord - b.ord);
+}
+function parseDailySheet(text) {
+  const rows = parseCsv(text);
+  if (rows.length < 3) return { people: [], dates: [] };
+  const dateRow = rows[0], headRow = rows[1];
+  const cols = dailyColumns(dateRow, headRow);
+  const dates = cols.map((c) => ({ ord: c.ord, label: shortDayLabel(c.label) }));
+  const people = [];
+  for (let r = 2; r < rows.length; r++) {
+    const row = rows[r];
+    const name = (row[0] || '').trim();
+    if (!name || /^name$/i.test(name)) continue; // skip blanks / notes rows (no name)
+    const days = {};
+    cols.forEach((c) => {
+      if (c.kind === 'day') {
+        const v = dailyNum(row[c.idx]);
+        if (v != null) days[c.ord] = { equiv: v, breakdown: null };
+      } else {
+        const b = {
+          edit: dailyNum(row[c.start]), review: dailyNum(row[c.start + 1]), onpage: dailyNum(row[c.start + 2]),
+          paid: dailyNum(row[c.start + 3]), offpage: dailyNum(row[c.start + 4]), additional: dailyNum(row[c.start + 5]),
+          total: dailyNum(row[c.start + 6]),
+        };
+        const any = ['edit', 'review', 'onpage', 'paid', 'offpage', 'additional', 'total'].some((k) => b[k] != null);
+        if (any) days[c.ord] = { equiv: b.total != null ? b.total : dailyCalc(b), breakdown: b };
+      }
+    });
+    if (Object.keys(days).length) people.push({ name, days });
+  }
+  return { people, dates };
+}
+
+async function loadDailySheet(file) {
+  const body = $('#daily-body');
+  body.innerHTML = `<div class="card"><div class="progress-note"><div class="spinner"></div><span>Loading the day-wise WC sheet…</span></div></div>`;
+  try {
+    let text, sheetName;
+    if (file) { text = await file.text(); sheetName = file.name; }
+    else { const res = await fetch(DAILY_SHEET_URL, { cache: 'no-store' }); if (!res.ok) throw new Error('HTTP ' + res.status); text = await res.text(); sheetName = 'Day wise WC (bundled)'; }
+    const { people, dates } = parseDailySheet(text);
+    state.daily = { ...state.daily, loaded: true, people, dates, sheetName, target: +$('#daily-target').value || 12000 };
+    if (!people.length) { body.innerHTML = `<div class="banner warn" style="margin:0">Couldn’t find any people/days in that sheet. Check the CSV format (a “Name” column, then day columns).</div>`; return; }
+    renderDaily();
+  } catch (e) {
+    body.innerHTML = `<div class="banner error" style="margin:0">Couldn’t load the sheet (${esc(e.message)}). Upload the day-wise WC CSV using the picker above.</div>`;
+  }
+}
+
+function renderDaily() {
+  const body = $('#daily-body'), d = state.daily;
+  const target = d.target || 12000;
+  const dates = d.dates;
+  // KPI strip.
+  let hitCells = 0, totalCells = 0, sumEquiv = 0;
+  d.people.forEach((p) => dates.forEach((dt) => { const c = p.days[dt.ord]; if (c && c.equiv != null) { totalCells++; sumEquiv += c.equiv; if (c.equiv >= target) hitCells++; } }));
+  const hitPct = totalCells ? Math.round((hitCells / totalCells) * 100) : 0;
+  const kpis = `<div class="stat-grid" style="margin-bottom:18px">
+      ${stat(d.people.length, 'Content team', 'accent')}
+      ${stat(dates.length, 'Days tracked', '')}
+      ${stat(target.toLocaleString(), 'Daily target', '')}
+      ${stat(hitPct + '%', 'Person-days on target', hitPct >= 50 ? 'ok' : 'warn')}
+    </div>`;
+
+  const head = `<tr><th class="corner">Person</th>${dates.map((dt) => `<th title="${esc(dt.label)}">${esc(dt.label)}</th>`).join('')}<th class="total-col">Avg / day</th></tr>`;
+  const rows = d.people.map((p) => {
+    let sum = 0, n = 0;
+    const cells = dates.map((dt) => {
+      const c = p.days[dt.ord];
+      if (!c || c.equiv == null) return `<td class="cell-0">·</td>`;
+      sum += c.equiv; n++;
+      const ratio = target ? c.equiv / target : 0;
+      const cls = c.equiv >= target ? 'hit' : ratio >= 0.8 ? 'near' : 'miss';
+      return `<td class="dcell ${cls}" data-p="${esc(p.name)}" data-d="${dt.ord}" title="${esc(p.name)} · ${esc(dt.label)}">${Math.round(c.equiv).toLocaleString()}</td>`;
+    }).join('');
+    const avg = n ? Math.round(sum / n) : 0;
+    const avgCls = avg >= target ? 'hit' : avg >= target * 0.8 ? 'near' : 'miss';
+    return `<tr><th class="rowhead dperson" data-p="${esc(p.name)}">${esc(p.name)}</th>${cells}<td class="total-col ${avgCls}">${avg.toLocaleString()}</td></tr>`;
+  }).join('');
+
+  body.innerHTML = kpis +
+    `<div class="card"><div class="ov-head"><h3>🎯 Daily editing-equivalent words <span class="muted" style="font-weight:400">· vs ${target.toLocaleString()}/day · ${esc(d.sheetName)}</span></h3><div class="ov-tools"><input class="input ov-search" id="daily-search" placeholder="🔍 Find a person…"><button class="export-btn" id="daily-csv">⬇ Excel/CSV</button></div></div>
+       <p class="hint">🟢 on/above target · 🟠 within 20% · 🔴 below. Click any cell for the day’s breakdown &amp; calc, or a name for their week.</p>
+       <div class="matrix-wrap daily-grid"><table class="matrix">${'<thead>' + head + '</thead>'}<tbody>${rows}</tbody></table></div>
+     </div>
+     <div id="daily-detail"></div>`;
+
+  $('#daily-csv').addEventListener('click', exportDaily);
+  $('#daily-search').addEventListener('input', (e) => {
+    const q = e.target.value.trim().toLowerCase();
+    $$('#daily-body tbody tr').forEach((tr) => { const h = tr.querySelector('.rowhead'); tr.hidden = !!q && !((h && h.textContent) || '').toLowerCase().includes(q); });
+  });
+  $$('#daily-body .dcell[data-p]').forEach((td) => td.addEventListener('click', () => showDailyDetail(td.dataset.p, +td.dataset.d)));
+  $$('#daily-body .dperson').forEach((th) => th.addEventListener('click', () => showPersonDetail(th.dataset.p)));
+}
+
+function dailyBreakdownLines(b, target) {
+  if (!b) return '<div class="muted">Only a daily total was recorded for this day (no work breakdown in the sheet).</div>';
+  const rowsDef = [
+    ['Edited', b.edit, '×1', (b.edit || 0) * 1],
+    ['Written (on-page)', b.onpage, '×1.5', (b.onpage || 0) * 1.5],
+    ['Written (off-page)', b.offpage, '÷3 ×1.5', ((b.offpage || 0) / 3) * 1.5],
+    ['Reviewed', b.review, '÷4', (b.review || 0) / 4],
+    ['Additional time (hrs)', b.additional, '×1,500', (b.additional || 0) * 1500],
+  ];
+  const lines = rowsDef.filter((r) => r[1] != null).map((r) => `<div class="db-line"><span>${esc(r[0])} <span class="muted">(${Number(r[1]).toLocaleString()} ${esc(r[2])})</span></span><span class="db-val">${Math.round(r[3]).toLocaleString()} equiv</span></div>`).join('');
+  const total = dailyCalc(b);
+  return `<div class="db-section"><div class="db-label">Calc breakdown</div>${lines || '<div class="muted">No work logged.</div>'}
+      <div class="db-line" style="border-top:1px solid var(--border);margin-top:6px;padding-top:10px"><span><b>Total (calc)</b></span><span class="db-val">${Math.round(total).toLocaleString()} / ${target.toLocaleString()}</span></div></div>`;
+}
+function showDailyDetail(name, ord) {
+  const d = state.daily, target = d.target || 12000;
+  const p = d.people.find((x) => x.name === name); if (!p) return;
+  const dt = d.dates.find((x) => x.ord === ord);
+  const c = p.days[ord] || {};
+  const pct = c.equiv != null && target ? Math.round((c.equiv / target) * 100) : 0;
+  const state_ = c.equiv == null ? 'no data' : c.equiv >= target ? `on target (${pct}%)` : `${pct}% of target`;
+  const el = $('#daily-detail');
+  el.innerHTML = `<div class="card" style="margin-top:16px">
+      <div class="ov-head"><h3><span class="mini-avatar">${esc(initials(name))}</span> ${esc(name)} — ${esc(dt ? dt.label : 'Day')}</h3><span class="report-tag">${esc(state_)}</span></div>
+      <div class="summary-hero" style="margin-bottom:14px"><b>${c.equiv != null ? Math.round(c.equiv).toLocaleString() : '—'}</b> editing-equivalent words · target <b>${target.toLocaleString()}</b>.</div>
+      ${dailyBreakdownLines(c.breakdown, target)}
+    </div>`;
+  el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+function showPersonDetail(name) {
+  const d = state.daily, target = d.target || 12000;
+  const p = d.people.find((x) => x.name === name); if (!p) return;
+  let sum = 0, n = 0, hit = 0;
+  const lines = d.dates.map((dt) => {
+    const c = p.days[dt.ord];
+    if (!c || c.equiv == null) return `<div class="db-line"><span>${esc(dt.label)}</span><span class="db-val muted">—</span></div>`;
+    sum += c.equiv; n++; if (c.equiv >= target) hit++;
+    const cls = c.equiv >= target ? 'ok' : 'warn';
+    return `<div class="db-line"><span>${esc(dt.label)}</span><span class="db-val" style="color:var(--${cls})">${Math.round(c.equiv).toLocaleString()}</span></div>`;
+  }).join('');
+  const avg = n ? Math.round(sum / n) : 0;
+  const el = $('#daily-detail');
+  el.innerHTML = `<div class="card" style="margin-top:16px">
+      <div class="ov-head"><h3><span class="mini-avatar">${esc(initials(name))}</span> ${esc(name)} — full period</h3><span class="report-tag">${hit}/${n} days on target</span></div>
+      <div class="summary-hero" style="margin-bottom:14px">Avg <b>${avg.toLocaleString()}</b>/day · <b>${Math.round(sum).toLocaleString()}</b> total over ${n} day${n !== 1 ? 's' : ''}.</div>
+      <div class="db-section"><div class="db-label">Day by day</div>${lines}</div>
+    </div>`;
+  el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+function exportDaily() {
+  const d = state.daily;
+  const header = ['Person', ...d.dates.map((dt) => dt.label), 'Avg/day'];
+  const rows = d.people.map((p) => {
+    let sum = 0, n = 0;
+    const cells = d.dates.map((dt) => { const c = p.days[dt.ord]; if (c && c.equiv != null) { sum += c.equiv; n++; return Math.round(c.equiv); } return ''; });
+    return [p.name, ...cells, n ? Math.round(sum / n) : 0];
+  });
+  downloadCsv(`daily-target-${Date.now()}.csv`, header, rows);
+}
+
+/* ═══════════════════════════════════════════════════════════
+   PREVIOUS WORK RECORDS (team-wise) — per-associate totals +
+   tracked-time utilisation, grouped by team.
+     • Total tasks  : every task assigned to the person TILL DATE.
+     • Overdue      : incomplete tasks past their due date, TILL DATE.
+     • Hours        : tracked time credited to whoever LOGGED it
+                      (created_by), for the previous working day,
+                      the last 7 days and the last 30 days.
+     • Utilisation  : hours ÷ fixed capacity (9h day · 44h week · 190h month).
+   People are matched to the roster by EMAIL / GID first, then name — see
+   public/js/roster.js, which also powers the scheduled manager email so the
+   two always agree.
+   ═══════════════════════════════════════════════════════════ */
+
+// Totals & overdue are counted TILL DATE: tasks are fetched from the Jan-2026
+// fetch floor (FETCH_SINCE_ISO) to now. Time entries are only read for timed
+// tasks touched in the last ~35 days — enough to fill the 30-day hours window
+// without the whole year's entry calls.
+const PREV_ENTRY_DAYS = 35;
+const PREV_TASK_FIELDS = 'name,completed,completed_at,due_on,due_at,modified_at,permalink_url,assignee.name,assignee.email,assignee.gid,actual_time_minutes';
+
+async function loadPrevRecords() {
+  const body = $('#prev-body');
+  if (!state.projects.length) { body.innerHTML = `<div class="banner warn" style="margin:0">No projects loaded for this workspace yet.</div>`; return; }
+  const gids = state.projects.map((p) => p.gid);
+  const onProgress = (msg) => { const s = body.querySelector('.progress-note > span'); if (s) s.textContent = msg; else body.innerHTML = `<div class="card"><div class="progress-note"><div class="spinner"></div><span>${esc(msg)}</span></div></div>`; };
+  const entryCutoff = +startOfToday() - PREV_ENTRY_DAYS * DAY;
+  try {
+    // 1) Every task TILL DATE (modified since the Jan-2026 floor) — few fields,
+    //    no per-task calls. Gives total-assigned + overdue counts across all time.
+    const tasks = []; const seenT = new Set(); let done = 0;
+    await mapPool(gids, 10, async (gid) => {
+      let arr;
+      try { arr = await asanaAll(`projects/${gid}/tasks`, `opt_fields=${PREV_TASK_FIELDS}&limit=100&modified_since=${encodeURIComponent(FETCH_SINCE_ISO)}`); }
+      catch { arr = []; }
+      arr.forEach((t) => { if (!seenT.has(t.gid)) { seenT.add(t.gid); tasks.push(t); } });
+      onProgress(`Scanning tasks (all time)… ${++done}/${gids.length} projects`);
+    });
+    // 2) Time entries only for tasks that logged time recently (bounds the calls).
+    const timed = tasks.filter((t) => (t.actual_time_minutes || 0) > 0 && (!t.modified_at || +new Date(t.modified_at) >= entryCutoff));
+    const entriesByTask = {};
+    let eDone = 0;
+    await mapPool(timed, 12, async (t) => {
+      let data;
+      try { const res = await asanaRetry(`tasks/${t.gid}/time_tracking_entries?opt_fields=duration_minutes,entered_on,created_by.name,created_by.email,created_by.gid`); data = res.data || []; }
+      catch { data = []; }
+      entriesByTask[t.gid] = data;
+      onProgress(`Reading tracked time… ${++eDone}/${timed.length} tasks`);
+    });
+    state.prev = { tasks, entriesByTask, builtAt: Date.now(), asOf: +startOfToday(), scanned: tasks.length, timed: timed.length };
+    renderPrev();
+  } catch (e) {
+    body.innerHTML = `<div class="banner error" style="margin:0">Couldn’t load previous work records: ${esc(e.message)}</div>`;
+  }
+}
+
+const PREV_COLS = [
+  'Associate', 'Total tasks', 'Overdue', 'Hrs — prev. day', 'Util % (/9h)',
+  'Hrs — 7 days', 'Util % (/44h)', 'Hrs — 30 days', 'Util % (/190h)',
+];
+const utilCls = (p) => p >= 90 ? 'u-hi' : p >= 60 ? 'u-mid' : 'u-lo';
+// `bucket` (optional) makes the cell a clickable drill target for that column.
+function prevUtilCell(min, cap, bucket) {
+  const p = Roster.utilPct(min, cap);
+  const drill = bucket && min > 0;
+  return `<td class="num ${utilCls(p)}${drill ? ' drill-cell' : ''}"${drill ? ` data-bucket="${bucket}"` : ''}>${p}%</td>`;
+}
+
+function prevMemberRow(r) {
+  const m = r.member;
+  const sub = m ? `<div class="pr-sub">${esc(m.ec)}${m.lead ? ' · <b>Lead</b>' : ''} · ${esc(m.role)}</div>` : '<div class="pr-sub muted">Not in the team roster</div>';
+  const search = ((r.name || '') + ' ' + (m ? m.role + ' ' + m.ec + ' ' + (m.emails || []).join(' ') : '')).toLowerCase();
+  // A numeric cell is clickable (opens the task detail panel) only when it has
+  // something to show; `bucket` names which task list that column drills into.
+  const dc = (bucket, has, extra) => `class="num${has ? ' drill-cell' : ''}${extra ? ' ' + extra : ''}"${has ? ` data-bucket="${bucket}"` : ''}`;
+  const hasTasks = (r.totalTasks || 0) > 0;
+  const nameDrill = hasTasks ? ' drill-cell' : '';
+  return `<tr class="pr-row" data-drill="${esc(r.key || '')}" data-pname="${esc(r.name || '')}" data-name="${esc((r.name || '').toLowerCase())}" data-search="${esc(search)}">
+    <td class="pr-firstcol${nameDrill}"${hasTasks ? ' data-bucket="assigned"' : ''}><div class="pr-name"><span class="mini-avatar">${esc(initials(r.name))}</span><span>${esc(r.name)}${sub}</span></div></td>
+    <td ${dc('assigned', hasTasks)}>${r.totalTasks || 0}</td>
+    <td ${dc('overdue', (r.overdue || 0) > 0)}>${r.overdue ? `<span style="color:var(--danger);font-weight:700">${r.overdue}</span>` : '0'}</td>
+    <td ${dc('prev', r.prevMin > 0)}>${Roster.hrs(r.prevMin)}</td>${prevUtilCell(r.prevMin, Roster.CAP_DAY, 'prev')}
+    <td ${dc('d7', r.min7 > 0)}>${Roster.hrs(r.min7)}</td>${prevUtilCell(r.min7, Roster.CAP_7, 'd7')}
+    <td ${dc('d30', r.min30 > 0)}>${Roster.hrs(r.min30)}</td>${prevUtilCell(r.min30, Roster.CAP_30, 'd30')}
+  </tr>`;
+}
+
+/* ─── Drill-down: a person's tasks behind one cell ──────────────
+   Clicking a cell (overdue count, hours, total tasks…) opens a side panel
+   listing exactly those tasks for that person. The per-person task lists are
+   derived here in the browser from the same raw tasks + time entries the
+   table is built from, bucketed identically to Roster.computeRecords so the
+   numbers always match the cell you clicked. */
+function buildPrevDrill() {
+  const { tasks, entriesByTask, asOf } = state.prev;
+  const asOfD = new Date(asOf); asOfD.setHours(0, 0, 0, 0);
+  const todayMs = +asOfD;
+  const prevDay = Roster.previousWorkingDay(todayMs);
+  const win7 = todayMs - 7 * DAY, win30 = todayMs - 30 * DAY;
+  const getEntries = (gid) => (entriesByTask && entriesByTask[gid]) || [];
+  const keyOf = (person) => {
+    const mm = Roster.matchPerson(person);
+    if (mm) return 'ec:' + mm.ec;
+    const k = (person && (person.gid || person.email || person.name)) ? String(person.gid || person.email || person.name) : 'Unknown';
+    return 'oth:' + k;
+  };
+  const drill = new Map();
+  const slot = (key) => { let d = drill.get(key); if (!d) { d = { assigned: [], overdue: [], prev: [], d7: [], d30: [] }; drill.set(key, d); } return d; };
+  (tasks || []).forEach((t) => {
+    const a = t.assignee;
+    if (a && (a.name || a.email || a.gid)) {
+      const d = slot(keyOf(a));
+      d.assigned.push(t);
+      if (!t.completed) { const due = Roster.parseDate(t.due_at || t.due_on); if (due && +due < todayMs) d.overdue.push(t); }
+    }
+    getEntries(t.gid).forEach((en) => {
+      const dd = en.entered_on ? Roster.parseDate(en.entered_on) : null; if (!dd) return;
+      const mins = en.duration_minutes || 0; if (!mins) return;
+      const ms = +dd;
+      const d = slot(keyOf(en.created_by));
+      const row = { gid: t.gid, name: t.name, permalink_url: t.permalink_url, minutes: mins, loggedOn: dd };
+      if (ms >= prevDay.start && ms < prevDay.end) d.prev.push(row);
+      if (ms >= win7 && ms < todayMs) d.d7.push(row);
+      if (ms >= win30 && ms < todayMs) d.d30.push(row);
+    });
+  });
+  return drill;
+}
+const PREV_BUCKETS = {
+  assigned: { title: 'All assigned tasks', kind: 'task' },
+  overdue: { title: 'Overdue tasks', kind: 'task', overdue: true },
+  prev: { title: 'Tasks worked on — previous working day', kind: 'time' },
+  d7: { title: 'Tasks worked on — last 7 days', kind: 'time' },
+  d30: { title: 'Tasks worked on — last 30 days', kind: 'time' },
+};
+function taskCellLink(name, url) {
+  return url ? `<a href="${esc(url)}" target="_blank" rel="noopener" class="drill-link">${esc(name || '(untitled)')} <span class="ext">↗</span></a>` : `<span>${esc(name || '(untitled)')}</span>`;
+}
+function prevDrillTable(bucket, list) {
+  const meta = PREV_BUCKETS[bucket] || PREV_BUCKETS.assigned;
+  if (!list.length) {
+    const msg = bucket === 'overdue' ? 'No overdue tasks 🎉' : meta.kind === 'time' ? 'No time logged in this window.' : 'No tasks.';
+    return `<p class="empty">${msg}</p>`;
+  }
+  if (meta.kind === 'time') {
+    const m = new Map();
+    list.forEach((row) => { let x = m.get(row.gid); if (!x) { x = { name: row.name, url: row.permalink_url, minutes: 0 }; m.set(row.gid, x); } x.minutes += row.minutes; });
+    const rows = [...m.values()].sort((a, b) => b.minutes - a.minutes);
+    const total = rows.reduce((s, x) => s + x.minutes, 0);
+    return `<table class="data drill-table"><thead><tr><th>Task</th><th class="num">Time logged</th></tr></thead>
+      <tbody>${rows.map((x) => `<tr><td class="wrap">${taskCellLink(x.name, x.url)}</td><td class="num">${fmtDuration(x.minutes)}</td></tr>`).join('')}</tbody>
+      <tfoot><tr><td>${rows.length} task${rows.length !== 1 ? 's' : ''}</td><td class="num">${fmtDuration(total)}</td></tr></tfoot></table>`;
+  }
+  const today = startOfToday();
+  const rows = list.slice().sort((a, b) => {
+    const da = parseDate(a.due_at || a.due_on), db = parseDate(b.due_at || b.due_on);
+    return (da ? +da : Infinity) - (db ? +db : Infinity);
+  });
+  const overdueCol = meta.overdue;
+  const th = `<th>Task</th><th>Due date</th>${overdueCol ? '<th class="num">Days overdue</th>' : '<th>Status</th>'}<th class="num">Actual time</th>`;
+  const bodyRows = rows.map((t) => {
+    const due = parseDate(t.due_at || t.due_on);
+    const dcell = overdueCol
+      ? `<td class="num"><span style="color:var(--danger);font-weight:700">${due ? Math.max(0, Math.floor((+today - +due) / DAY)) : '—'}</span></td>`
+      : `<td>${statusWord({ completed: t.completed, overdue: !t.completed && due && due < today })}</td>`;
+    return `<tr><td class="wrap">${taskCellLink(t.name, t.permalink_url)}</td><td>${due ? fmtDate(due) : '—'}</td>${dcell}<td class="num">${t.actual_time_minutes ? fmtDuration(t.actual_time_minutes) : '—'}</td></tr>`;
+  }).join('');
+  return `<table class="data drill-table"><thead><tr>${th}</tr></thead><tbody>${bodyRows}</tbody></table>`;
+}
+function openPrevDrill(key, bucket, pname) {
+  if (!key || !bucket) return;
+  if (!state._prevDrill) state._prevDrill = buildPrevDrill();
+  const d = state._prevDrill.get(key) || { assigned: [], overdue: [], prev: [], d7: [], d30: [] };
+  const meta = PREV_BUCKETS[bucket] || PREV_BUCKETS.assigned;
+  const list = d[bucket] || [];
+  const count = meta.kind === 'time' ? new Set(list.map((x) => x.gid)).size : list.length;
+  closePrevDrill();
+  const overlay = document.createElement('div');
+  overlay.className = 'drill-overlay'; overlay.id = 'drill-overlay';
+  overlay.innerHTML = `<aside class="drill-drawer" role="dialog" aria-modal="true" aria-label="Task details">
+      <div class="drill-head">
+        <div class="drill-head-text"><div class="drill-person">${esc(pname || 'Person')}</div>
+          <div class="drill-col">${esc(meta.title)} <span class="drill-count">· ${count}</span></div></div>
+        <button class="drill-close" aria-label="Close" title="Close">✕</button>
+      </div>
+      <div class="drill-body">${prevDrillTable(bucket, list)}</div>
+    </aside>`;
+  document.body.appendChild(overlay);
+  requestAnimationFrame(() => overlay.classList.add('open'));
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) closePrevDrill(); });
+  overlay.querySelector('.drill-close').addEventListener('click', closePrevDrill);
+}
+function closePrevDrill() { const el = $('#drill-overlay'); if (el) el.remove(); }
+
+// A bold summing row shown at the END of each team — team totals for tasks,
+// overdue and tracked hours, with utilisation measured against the team's
+// combined capacity (per-person cap × member count).
+function prevTeamTotalRow(t, label) {
+  const n = t.members || 1;
+  return `<tr class="pr-team-total">
+    <td class="pr-firstcol"><span class="pr-total-label">${esc(label || 'Team total')}</span><span class="pr-total-sub">${t.members} member${t.members !== 1 ? 's' : ''}</span></td>
+    <td class="num">${t.totalTasks || 0}</td>
+    <td class="num">${t.overdue ? `<span style="color:var(--danger);font-weight:700">${t.overdue}</span>` : '0'}</td>
+    <td class="num">${Roster.hrs(t.prevMin)}</td>${prevUtilCell(t.prevMin, Roster.CAP_DAY * n)}
+    <td class="num">${Roster.hrs(t.min7)}</td>${prevUtilCell(t.min7, Roster.CAP_7 * n)}
+    <td class="num">${Roster.hrs(t.min30)}</td>${prevUtilCell(t.min30, Roster.CAP_30 * n)}
+  </tr>`;
+}
+
+function renderPrev() {
+  const body = $('#prev-body');
+  state._prevDrill = null; // rebuilt lazily on first cell click of this render
+  const res = Roster.computeRecords(state.prev.tasks, state.prev.entriesByTask, state.prev.asOf);
+
+  const sectionFor = (team) => {
+    const rows = team.members;
+    const t = team.totals;
+    const meta = `${t.members} member${t.members !== 1 ? 's' : ''} · ${t.totalTasks} tasks · ${t.overdue} overdue · ${Roster.hrs(t.min30)}h in 30d`;
+    const mgr = team.managerName ? ` · lead: ${esc(team.managerName)}` : '';
+    return `<tbody class="pr-team" data-team="${esc(team.key)}">
+      <tr class="pr-team-head"><td class="pr-firstcol" colspan="${PREV_COLS.length}"><span class="pr-team-name">${esc(team.label)}</span><span class="pr-team-meta">${esc(meta)}${mgr}</span></td></tr>
+      ${rows.map(prevMemberRow).join('')}
+      ${prevTeamTotalRow(t, team.label + ' total')}
+    </tbody>`;
+  };
+
+  // "Others" — people with activity who aren't in the roster.
+  const otherSection = res.others.length ? `<tbody class="pr-team" data-team="__others__">
+      <tr class="pr-team-head"><td class="pr-firstcol" colspan="${PREV_COLS.length}"><span class="pr-team-name">${esc(Roster.OTHERS_TEAM)}</span><span class="pr-team-meta">${res.others.length} with activity but not mapped to a team</span></td></tr>
+      ${res.others.map(prevMemberRow).join('')}
+      ${prevTeamTotalRow(Roster.totalsOf(res.others), 'Total')}
+    </tbody>` : '';
+
+  const teamOpts = ['all', ...res.teams.map((t) => t.key), ...(res.others.length ? ['__others__'] : [])]
+    .map((k) => { const lbl = k === 'all' ? 'All teams' : k === '__others__' ? Roster.OTHERS_TEAM : (Roster.teamByKey(k) || {}).label || k; return `<option value="${esc(k)}">${esc(lbl)}</option>`; }).join('');
+
+  const head = '<thead><tr>' + PREV_COLS.map((c, i) => `<th${i === 0 ? ' class="pr-firstcol"' : ' class="num"'}>${esc(c)}</th>`).join('') + '</tr></thead>';
+  const asOf = fmtDate(state.prev.asOf);
+  const prevLabel = new Date(res.prevDay.dateMs).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+  const scanNote = state.prev.scanned != null ? ` · ${state.prev.scanned.toLocaleString()} tasks scanned` : '';
+
+  body.innerHTML = `
+    <div class="card pr-card">
+      <div class="ov-head pr-head">
+        <div class="pr-title">
+          <h3>Team-wise work records</h3>
+          <span class="pr-asof">as of ${esc(asOf)} · prev. day ${esc(prevLabel)}${esc(scanNote)}</span>
+        </div>
+        <div class="ov-tools">
+          <input class="input ov-search" id="prev-search" placeholder="Search associate…" value="${esc(state.prevFilter.search)}">
+          <select class="select" id="prev-team">${teamOpts}</select>
+          <button class="export-btn" id="prev-csv">⬇ CSV</button>
+          <button class="export-btn" id="prev-reload" title="Reload from Asana">⟳</button>
+        </div>
+      </div>
+      <div class="pr-legend">Utilisation vs ${Roster.CAP_DAY}h&nbsp;/&nbsp;${Roster.CAP_7}h&nbsp;/&nbsp;${Roster.CAP_30}h &nbsp;·&nbsp; <span class="dot u-hi"></span>≥90% <span class="dot u-mid"></span>60–89% <span class="dot u-lo"></span>&lt;60%</div>
+      <div class="table-wrap pr-wrap"><table class="data pr-table">${head}${res.teams.map(sectionFor).join('')}${otherSection}</table></div>
+    </div>`;
+
+  $('#prev-team').value = (res.teams.some((t) => t.key === state.prevFilter.team) || state.prevFilter.team === '__others__') ? state.prevFilter.team : 'all';
+  $('#prev-csv').addEventListener('click', () => exportPrev(res));
+  $('#prev-reload').addEventListener('click', () => { state.prev = null; loadPrevRecords(); });
+  // Click any drillable cell → open that person's task list for that column.
+  const tbl = body.querySelector('table.pr-table');
+  if (tbl) tbl.addEventListener('click', (e) => {
+    const cell = e.target.closest('.drill-cell'); if (!cell) return;
+    const row = cell.closest('tr.pr-row'); if (!row || !row.dataset.drill) return;
+    openPrevDrill(row.dataset.drill, cell.dataset.bucket, row.dataset.pname);
+  });
+  $('#prev-search').addEventListener('input', debounce((e) => { state.prevFilter.search = e.target.value; applyPrevFilter(); }, 120));
+  $('#prev-team').addEventListener('change', (e) => { state.prevFilter.team = e.target.value; applyPrevFilter(); });
+  applyPrevFilter();
+}
+
+// Live hide/show rows & whole teams by the search text + team dropdown.
+function applyPrevFilter() {
+  const q = state.prevFilter.search.trim().toLowerCase();
+  const team = state.prevFilter.team;
+  $$('#prev-body tbody.pr-team').forEach((tb) => {
+    const teamMatch = team === 'all' || tb.dataset.team === team;
+    let shown = 0;
+    tb.querySelectorAll('tr.pr-row').forEach((tr) => {
+      const hit = teamMatch && (!q || (tr.dataset.search || '').includes(q));
+      tr.hidden = !hit; if (hit) shown++;
+    });
+    const headRow = tb.querySelector('tr.pr-team-head');
+    if (headRow) headRow.hidden = shown === 0;
+    // Team totals cover the whole team, so they'd be misleading beside a
+    // search-filtered subset — show them only when no search is active.
+    const totalRow = tb.querySelector('tr.pr-team-total');
+    if (totalRow) totalRow.hidden = shown === 0 || !!q;
+    tb.hidden = shown === 0;
+  });
+}
+
+function exportPrev(res) {
+  const header = ['Team', 'Associate', 'E-code', 'Role', 'Total tasks', 'Overdue',
+    'Hrs prev-day', 'Util% /9h', 'Hrs 7d', 'Util% /44h', 'Hrs 30d', 'Util% /190h'];
+  const rows = [];
+  const line = (team, r) => [
+    team, r.name, r.member ? r.member.ec : '', r.member ? r.member.role : '',
+    r.totalTasks || 0, r.overdue || 0,
+    Roster.hrs(r.prevMin), Roster.utilPct(r.prevMin, Roster.CAP_DAY) + '%',
+    Roster.hrs(r.min7), Roster.utilPct(r.min7, Roster.CAP_7) + '%',
+    Roster.hrs(r.min30), Roster.utilPct(r.min30, Roster.CAP_30) + '%',
+  ];
+  res.teams.forEach((t) => t.members.forEach((r) => rows.push(line(t.label, r))));
+  res.others.forEach((r) => rows.push(line(Roster.OTHERS_TEAM, r)));
+  downloadCsv(`previous-work-records-${Date.now()}.csv`, header, rows);
+}
+
 /* ─── Views / theme / chrome ───────────────────────────────── */
-function switchView(name) { $$('.nav-item').forEach((n) => n.classList.toggle('active', n.dataset.view === name)); $('#view-dashboard').hidden = name !== 'dashboard'; $('#view-custom').hidden = name !== 'custom'; }
+function switchView(name) {
+  $$('.nav-item').forEach((n) => n.classList.toggle('active', n.dataset.view === name));
+  $('#view-dashboard').hidden = name !== 'dashboard';
+  $('#view-custom').hidden = name !== 'custom';
+  $('#view-daily').hidden = name !== 'daily';
+  $('#view-prev').hidden = name !== 'prev';
+  if (name === 'daily' && !state.daily.loaded) loadDailySheet(); // lazy first load
+  if (name === 'prev' && !state.prev) loadPrevRecords();          // lazy first load
+}
 function applyTheme() { document.documentElement.setAttribute('data-theme', settings.theme); document.documentElement.style.setProperty('--accent', settings.accent); const p = $('#accent-picker'); if (p) p.value = settings.accent; }
 
 function wireChrome() {
@@ -1362,6 +1956,7 @@ function wireChrome() {
   $('#emp-btn').addEventListener('click', (e) => { e.stopPropagation(); toggleMenu('#emp-menu'); });
   document.addEventListener('click', (e) => { if (!e.target.closest('.proj-filter')) { $('#proj-menu').hidden = true; $('#emp-menu').hidden = true; } });
   $('#run-btn').addEventListener('click', runReport);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closePrevDrill(); });
 
   // Department (portfolio) → limits the projects shown in the picker.
   $('#portfolio-select').addEventListener('change', async (e) => {
@@ -1383,6 +1978,11 @@ function wireChrome() {
   $('#chat-send').addEventListener('click', runCustom);
   $('#chat-text').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) runCustom(); });
   aiExamples();
+
+  // Daily Target controls.
+  $('#daily-file').addEventListener('change', (e) => { const f = e.target.files && e.target.files[0]; if (f) loadDailySheet(f); });
+  $('#daily-reload').addEventListener('click', () => { $('#daily-file').value = ''; loadDailySheet(); });
+  $('#daily-target').addEventListener('input', debounce(() => { state.daily.target = +$('#daily-target').value || 12000; if (state.daily.loaded) renderDaily(); }, 250));
 }
 
 boot();

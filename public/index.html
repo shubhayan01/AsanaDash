@@ -19,6 +19,8 @@
       <nav class="nav">
         <button class="nav-item active" data-view="dashboard"><svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg><span>Time Report</span></button>
         <button class="nav-item" data-view="custom"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>Custom Report</span></button>
+        <button class="nav-item" data-view="daily"><svg viewBox="0 0 24 24"><path d="M9 11l3 3L22 4M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg><span>Daily Target</span></button>
+        <button class="nav-item" data-view="prev"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M7 14l3-3 3 3 5-6"/></svg><span>Previous Work Records</span></button>
       </nav>
       <div class="sidebar-foot">
         <button id="theme-btn" class="ghost-btn"><span>◐ Theme</span></button>
@@ -114,9 +116,51 @@
           <div class="placeholder"><div class="placeholder-icon">💬</div><h3>Ask for any report</h3><p class="muted">Try: “time per project this quarter”, “who worked the most on Marketing”, “employee vs project time matrix”.</p></div>
         </div>
       </section>
+
+      <!-- ══ DAILY TARGET (content team) ══ -->
+      <section id="view-daily" class="view" hidden>
+        <div class="view-title">
+          <h1>Daily Target <span class="report-tag">Content team</span></h1>
+          <p class="muted">Editing-equivalent words per person, per day, against the daily target. Data comes from the day-wise WC sheet. Click any cell for the day’s breakdown &amp; calc.</p>
+        </div>
+
+        <div class="query card daily-controls">
+          <div class="ctrl">
+            <label>Daily target (equiv. words)</label>
+            <input type="number" id="daily-target" class="input" value="12000" min="0" step="500" />
+          </div>
+          <div class="ctrl grow">
+            <label>Day-wise WC sheet (CSV)</label>
+            <div class="range-inputs">
+              <input type="file" id="daily-file" class="input" accept=".csv,text/csv" />
+              <button id="daily-reload" class="export-btn" title="Reload the bundled sheet">⟳ Bundled</button>
+            </div>
+          </div>
+          <div class="daily-legend muted">
+            <b>Calc:</b> Edit×1 + On-page×1.5 + Off-page÷3×1.5 + Review÷4 + Additional-hrs×1,500
+          </div>
+        </div>
+
+        <div id="daily-body">
+          <div class="placeholder"><div class="placeholder-icon">🎯</div><h3>Loading the day-wise WC sheet…</h3><p class="muted">If nothing appears, upload the CSV above.</p></div>
+        </div>
+      </section>
+
+      <!-- ══ PREVIOUS WORK RECORDS (team-wise) ══ -->
+      <section id="view-prev" class="view" hidden>
+        <div class="view-title">
+          <h1>Previous Work Records <span class="report-tag">Team-wise</span></h1>
+          <p class="muted">Tasks &amp; tracked-time per associate, grouped by team.</p>
+        </div>
+
+        <div id="prev-body">
+          <div class="placeholder"><div class="placeholder-icon">📋</div><h3>Loading…</h3></div>
+        </div>
+      </section>
     </div>
   </div>
 
+  <script src="/js/roster.js"></script>
   <script src="/js/dashboard.js"></script>
 </body>
 </html>
