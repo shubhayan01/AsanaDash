@@ -1633,7 +1633,12 @@ function exportDaily() {
 // fetch floor (FETCH_SINCE_ISO) to now. Time entries are only read for timed
 // tasks touched in the last ~35 days — enough to fill the 30-day hours window
 // without the whole year's entry calls.
-const PREV_ENTRY_DAYS = 35;
+// The report only ever shows the previous working day / last 7 / last 30 days,
+// so we fetch just a 30-day window of tasks (those modified in the 30 days up
+// to the as-of date) instead of every task since the Jan-2026 floor. On first
+// load that's the last 30 days from today; pick an earlier date and it fetches
+// that date's 30-day window. Far fewer tasks per project → much faster load.
+const PREV_WINDOW_DAYS = 30;
 const PREV_TASK_FIELDS = 'name,completed,completed_at,created_at,due_on,due_at,modified_at,permalink_url,assignee.name,assignee.email,assignee.gid,actual_time_minutes';
 
 // Re-shape the raw tasks to how they looked AS OF a chosen date, so picking a
@@ -1654,29 +1659,31 @@ function asOfSnapshot(tasks, asOfMs) {
   }, []);
 }
 
-// `asOf` (ms, start-of-day) defaults to today. Entries are read for tasks
-// touched within ~35 days BEFORE the as-of date, which is enough to fill the
-// 30-day hours window for whatever date is picked.
+// `asOf` (ms, start-of-day) defaults to today. Only tasks modified within the
+// 30-day window ending on the as-of date are fetched — enough to fill every
+// column (prev working day / 7 / 30 days) while staying light.
 async function loadPrevRecords(asOf) {
   const asOfMs = asOf != null ? +asOf : +startOfToday();
   const body = $('#prev-body');
   if (!state.projects.length) { body.innerHTML = `<div class="banner warn" style="margin:0">No projects loaded for this workspace yet.</div>`; return; }
   const gids = state.projects.map((p) => p.gid);
   const onProgress = (msg) => { const s = body.querySelector('.progress-note > span'); if (s) s.textContent = msg; else body.innerHTML = `<div class="card"><div class="progress-note"><div class="spinner"></div><span>${esc(msg)}</span></div></div>`; };
-  const entryCutoff = asOfMs - PREV_ENTRY_DAYS * DAY;
+  // 30-day window up to the as-of date, never earlier than the server floor.
+  const windowStartMs = Math.max(asOfMs - PREV_WINDOW_DAYS * DAY, Date.parse(FETCH_SINCE_ISO) || 0);
+  const sinceIso = new Date(windowStartMs).toISOString();
   try {
-    // 1) Every task TILL DATE (modified since the Jan-2026 floor) — few fields,
-    //    no per-task calls. Gives total-assigned + overdue counts across all time.
+    // 1) Tasks modified in the 30-day window — few fields, no per-task calls.
+    //    Gives the open-task + overdue counts and the set to read time from.
     const tasks = []; const seenT = new Set(); let done = 0;
     await mapPool(gids, 10, async (gid) => {
       let arr;
-      try { arr = await asanaAll(`projects/${gid}/tasks`, `opt_fields=${PREV_TASK_FIELDS}&limit=100&modified_since=${encodeURIComponent(FETCH_SINCE_ISO)}`); }
+      try { arr = await asanaAll(`projects/${gid}/tasks`, `opt_fields=${PREV_TASK_FIELDS}&limit=100&modified_since=${encodeURIComponent(sinceIso)}`); }
       catch { arr = []; }
       arr.forEach((t) => { if (!seenT.has(t.gid)) { seenT.add(t.gid); tasks.push(t); } });
-      onProgress(`Scanning tasks (all time)… ${++done}/${gids.length} projects`);
+      onProgress(`Scanning tasks (last 30 days)… ${++done}/${gids.length} projects`);
     });
-    // 2) Time entries only for tasks that logged time recently (bounds the calls).
-    const timed = tasks.filter((t) => (t.actual_time_minutes || 0) > 0 && (!t.modified_at || +new Date(t.modified_at) >= entryCutoff));
+    // 2) Time entries for the tasks in that window that logged any time.
+    const timed = tasks.filter((t) => (t.actual_time_minutes || 0) > 0);
     const entriesByTask = {};
     let eDone = 0;
     await mapPool(timed, 12, async (t) => {
@@ -1886,7 +1893,8 @@ function renderPrev() {
   const head = '<thead><tr>' + PREV_COLS.map((c, i) => `<th${i === 0 ? ' class="pr-firstcol"' : ' class="num"'}>${esc(c)}</th>`).join('') + '</tr></thead>';
   const asOf = fmtDate(state.prev.asOf);
   const prevLabel = new Date(res.prevDay.dateMs).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
-  const scanNote = state.prev.scanned != null ? ` · ${state.prev.scanned.toLocaleString()} tasks scanned` : '';
+  const scanNote = state.prev.scanned != null ? ` · ${state.prev.scanned.toLocaleString()} tasks in window` : '';
+  const windowLabel = `${fmtDate(state.prev.asOf - PREV_WINDOW_DAYS * DAY)} – ${fmtDate(state.prev.asOf)}`;
   const isToday = state.prev.asOf === +startOfToday();
   const asOfInputVal = toDateInput(state.prev.asOf);
   const todayInputVal = toDateInput(+startOfToday());
@@ -1896,7 +1904,7 @@ function renderPrev() {
       <div class="ov-head pr-head">
         <div class="pr-title">
           <h3>Team-wise work records</h3>
-          <span class="pr-asof">as of ${esc(asOf)} · prev. day ${esc(prevLabel)}${esc(scanNote)}${isToday ? '' : ' · <b>viewing a past date</b>'}</span>
+          <span class="pr-asof">as of ${esc(asOf)} · 30-day window ${esc(windowLabel)} · prev. day ${esc(prevLabel)}${esc(scanNote)}${isToday ? '' : ' · <b>viewing a past date</b>'}</span>
         </div>
         <div class="ov-tools">
           <label class="pr-asof-pick" title="Show the data as it stood on this date">As of
