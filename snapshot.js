@@ -50,6 +50,13 @@ const TASK_FIELDS = [
   'custom_fields.people_value.name', 'custom_fields.type',
 ].join(',');
 
+// Minimal fields for the "all incomplete tasks, any age" fetch that backs the
+// Previous Work Records total-open / overdue columns (no time entries needed).
+const OPEN_FIELDS = [
+  'name', 'completed', 'created_at', 'due_on', 'due_at',
+  'assignee.name', 'assignee.gid', 'assignee.email', 'permalink_url', 'actual_time_minutes',
+].join(',');
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // YYYY-MM-DD in India Standard Time — the "cache day" the nightly job aligns to.
@@ -256,6 +263,16 @@ function createSnapshot(opts = {}) {
     const live = new Set(rec.tasks.map((t) => t.gid));
     for (const tg of Object.keys(rec.entries)) if (!live.has(tg)) delete rec.entries[tg];
 
+    // ALL incomplete tasks, regardless of age — NOT floored by modified_since —
+    // so the work-records total-open / overdue counts are truly "till date".
+    // `completed_since=now` returns only incomplete tasks; this is list calls
+    // only (no per-task entry fetch), and is kept separate from rec.tasks so the
+    // time columns and the main dashboard stay floored/unchanged.
+    try {
+      rec.openTasks = await asanaAll(`projects/${gid}/tasks`, `opt_fields=${OPEN_FIELDS}&limit=100&completed_since=now`);
+      rec.openTasks.forEach((t) => { t._projectGid = gid; t._projectName = name; });
+    } catch { rec.openTasks = prior.openTasks || []; }
+
     rec.builtAt = new Date().toISOString();
     await writeRec(ws, gid, rec);
     return rec;
@@ -417,6 +434,9 @@ function createSnapshot(opts = {}) {
         const rec = await readRec(ws, gid);
         if (!rec) continue;
         (rec.tasks || []).forEach((t) => { if (!taskById.has(t.gid)) taskById.set(t.gid, t); });
+        // Add the un-floored incomplete tasks for true till-date totals/overdue.
+        // rec.tasks is added first, so a task in both keeps its richer version.
+        (rec.openTasks || []).forEach((t) => { if (!taskById.has(t.gid)) taskById.set(t.gid, t); });
         Object.assign(entriesByTask, rec.entries || {});
       }
     }
