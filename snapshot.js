@@ -50,10 +50,12 @@ const TASK_FIELDS = [
   'custom_fields.people_value.name', 'custom_fields.type',
 ].join(',');
 
-// Minimal fields for the "all incomplete tasks, any age" fetch that backs the
-// Previous Work Records total-open / overdue columns (no time entries needed).
+// Minimal fields for the per-assignee "all incomplete tasks" search that backs
+// the Previous Work Records total-open / overdue columns. Fetched by ASSIGNEE
+// across the whole workspace (so subtasks and no-project tasks are included,
+// which a project-by-project walk misses); no time entries needed here.
 const OPEN_FIELDS = [
-  'name', 'completed', 'created_at', 'due_on', 'due_at',
+  'name', 'completed', 'completed_at', 'created_at', 'due_on', 'due_at',
   'assignee.name', 'assignee.gid', 'assignee.email', 'permalink_url', 'actual_time_minutes',
 ].join(',');
 
@@ -151,8 +153,10 @@ function createSnapshot(opts = {}) {
     try { await fsp.stat(fileFor(ws, gid)); return true; } catch { return false; }
   }
   async function listCachedGids(ws) {
-    if (!diskOk) return [...memStore.keys()].filter((k) => k.startsWith(ws + ':')).map((k) => k.slice(ws.length + 1));
-    try { return (await fsp.readdir(path.join(DATA_DIR, String(ws)))).filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -5)); }
+    // Names starting with '_' are reserved (e.g. the workspace-level open-tasks
+    // record), not project files — exclude them so they aren't treated as projects.
+    if (!diskOk) return [...memStore.keys()].filter((k) => k.startsWith(ws + ':') && !k.slice(ws.length + 1).startsWith('_')).map((k) => k.slice(ws.length + 1));
+    try { return (await fsp.readdir(path.join(DATA_DIR, String(ws)))).filter((f) => f.endsWith('.json') && !f.startsWith('_')).map((f) => f.slice(0, -5)); }
     catch { return []; }
   }
 
@@ -263,19 +267,53 @@ function createSnapshot(opts = {}) {
     const live = new Set(rec.tasks.map((t) => t.gid));
     for (const tg of Object.keys(rec.entries)) if (!live.has(tg)) delete rec.entries[tg];
 
-    // ALL incomplete tasks, regardless of age — NOT floored by modified_since —
-    // so the work-records total-open / overdue counts are truly "till date".
-    // `completed_since=now` returns only incomplete tasks; this is list calls
-    // only (no per-task entry fetch), and is kept separate from rec.tasks so the
-    // time columns and the main dashboard stay floored/unchanged.
-    try {
-      rec.openTasks = await asanaAll(`projects/${gid}/tasks`, `opt_fields=${OPEN_FIELDS}&limit=100&completed_since=now`);
-      rec.openTasks.forEach((t) => { t._projectGid = gid; t._projectName = name; });
-    } catch { rec.openTasks = prior.openTasks || []; }
-
     rec.builtAt = new Date().toISOString();
     await writeRec(ws, gid, rec);
     return rec;
+  }
+
+  /* ── All incomplete tasks per person, workspace-wide (search) ──
+   * Totals + overdue must count tasks the way Asana does: by ASSIGNEE across
+   * the whole workspace. Walking project task lists misses subtasks and tasks
+   * that belong to no project — which is why the counts came out low. The
+   * search endpoint returns everything assigned to a person. Stored once per
+   * workspace in a reserved '_open' record (not a project), merged into the
+   * work-records aggregation only; the time columns + main dashboard are
+   * untouched. NOTE: search returns at most 100 tasks per person with no
+   * pagination, so a person with >100 open tasks is capped at 100 (sorted by
+   * due date, so the oldest/overdue ones are kept). */
+  const OPEN_KEY = '_open';
+  const openInFlight = new Map(); // ws → in-progress refresh promise
+  function rosterGids() {
+    const R = require('./public/js/roster.js');
+    const s = new Set();
+    R.TEAM_ROSTER.forEach((m) => (m.gids || []).forEach((g) => { const k = String(g || '').trim(); if (k) s.add(k); }));
+    return [...s];
+  }
+  async function refreshOpenTasks(ws) {
+    const gids = rosterGids();
+    const byGid = new Map();
+    await mapPool(gids, CONCURRENCY, async (g) => {
+      if (aborted) return;
+      try {
+        const res = await asanaGet(`workspaces/${ws}/tasks/search?assignee.any=${encodeURIComponent(g)}&completed=false&opt_fields=${OPEN_FIELDS}&limit=100&sort_by=due_date&sort_ascending=true`);
+        (res.data || []).forEach((t) => { if (t && t.gid && !byGid.has(t.gid)) byGid.set(t.gid, t); });
+      } catch (e) { lastError = String(e); }
+    });
+    const rec = { ws, openTasks: [...byGid.values()], builtAt: new Date().toISOString(), day: istCacheDay() };
+    await writeRec(ws, OPEN_KEY, rec);
+    return rec;
+  }
+  // Return the open-tasks record, refreshing when missing or from a past IST day.
+  // First build (no prior) is awaited so the tab isn't empty; a stale prior is
+  // returned at once while a fresh build runs in the background (UI re-polls).
+  async function ensureOpenFresh(ws) {
+    const cur = await readRec(ws, OPEN_KEY);
+    if (cur && cur.day === istCacheDay()) return cur;
+    if (!openInFlight.has(ws)) {
+      openInFlight.set(ws, refreshOpenTasks(ws).catch((e) => { lastError = String(e); return cur; }).finally(() => openInFlight.delete(ws)));
+    }
+    return cur || openInFlight.get(ws);
   }
 
   /* ── Public: return the ALREADY-cached part of a scope ─────────
@@ -373,6 +411,10 @@ function createSnapshot(opts = {}) {
           if (!alive()) return;
           try { await buildProject(ws, gid, null); } catch (e) { lastError = String(e); }
         });
+
+        // 4) Refresh the workspace-wide per-assignee incomplete-task list that
+        //    backs the Previous Work Records total-open / overdue columns.
+        if (alive()) { try { await refreshOpenTasks(ws); } catch (e) { lastError = String(e); } }
       }
       if (alive()) lastRunAt = runStart;
       console.log(`  📸 Cache refresh ${alive() ? 'done' : 'stopped'} in ${((Date.now() - t0) / 1000).toFixed(1)}s — gap ${gap}ms, day ${istCacheDay()}.`);
@@ -434,11 +476,13 @@ function createSnapshot(opts = {}) {
         const rec = await readRec(ws, gid);
         if (!rec) continue;
         (rec.tasks || []).forEach((t) => { if (!taskById.has(t.gid)) taskById.set(t.gid, t); });
-        // Add the un-floored incomplete tasks for true till-date totals/overdue.
-        // rec.tasks is added first, so a task in both keeps its richer version.
-        (rec.openTasks || []).forEach((t) => { if (!taskById.has(t.gid)) taskById.set(t.gid, t); });
         Object.assign(entriesByTask, rec.entries || {});
       }
+      // Merge the workspace-wide per-assignee incomplete tasks (subtasks +
+      // no-project tasks included) for true till-date totals/overdue. Project
+      // tasks were added first, so a task in both keeps its richer version.
+      const open = await readRec(ws, OPEN_KEY);
+      if (open) (open.openTasks || []).forEach((t) => { if (t && t.gid && !taskById.has(t.gid)) taskById.set(t.gid, t); });
     }
     return { tasks: [...taskById.values()], entriesByTask };
   }
@@ -455,9 +499,10 @@ function createSnapshot(opts = {}) {
   // records + drill data for one workspace, as of a given date, plus a
   // coverage note so the UI can show "still warming" and refresh.
   async function workRecords(ws, asOfMs) {
+    await ensureOpenFresh(ws); // workspace-wide incomplete tasks for totals/overdue
     const records = await computeWorkRecords(ws, asOfMs, { drill: true });
     const cov = await ensureCoverage(ws); // warm anything not cached yet
-    return { records, coverage: cov, building: building || warming, day: istCacheDay() };
+    return { records, coverage: cov, building: building || warming || openInFlight.has(ws), day: istCacheDay() };
   }
 
   // Make sure every project in the workspace is (being) cached, so coverage
