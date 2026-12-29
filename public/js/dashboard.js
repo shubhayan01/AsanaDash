@@ -1667,7 +1667,7 @@ async function loadPrevRecords(asOf) {
 function switchViewName() { const a = document.querySelector('.nav-item.active'); return a ? a.dataset.view : null; }
 
 const PREV_COLS = [
-  'Associate', 'Total open task as on date', 'Over due task as on date',
+  'Associate', 'Total open tasks till date (incl. overdue)', 'Overdue tasks till date',
   'Actual hrs from previous working day', `Util % (/${Roster.CAP_DAY}h)`,
   'Actual hrs from last 7 wd', `Util % (/${Roster.CAP_7}h)`,
   'Actual hrs from last 30 wd', `Util % (/${Roster.CAP_30}h)`,
@@ -1682,7 +1682,7 @@ function prevUtilCell(min, cap, bucket) {
 
 function prevMemberRow(r) {
   const m = r.member;
-  const sub = m ? `<div class="pr-sub">${esc(m.ec)}${m.lead ? ' · <b>Lead</b>' : ''} · ${esc(m.role)}</div>` : '<div class="pr-sub muted">Not in the team roster</div>';
+  const sub = m ? `<div class="pr-sub">${esc(m.ec)}${m.lead ? ' · <b>Lead</b>' : ''} · ${esc(m.role)}</div>` : '';
   const search = ((r.name || '') + ' ' + (m ? m.role + ' ' + m.ec + ' ' + (m.emails || []).join(' ') : '')).toLowerCase();
   // A numeric cell is clickable (opens the task detail panel) only when it has
   // something to show; `bucket` names which task list that column drills into.
@@ -1801,15 +1801,8 @@ function renderPrev() {
     </tbody>`;
   };
 
-  // "Others" — people with activity who aren't in the roster.
-  const otherSection = res.others.length ? `<tbody class="pr-team" data-team="__others__">
-      <tr class="pr-team-head"><td class="pr-firstcol" colspan="${PREV_COLS.length}"><span class="pr-team-name">${esc(Roster.OTHERS_TEAM)}</span><span class="pr-team-meta">${res.others.length} with activity but not mapped to a team</span></td></tr>
-      ${res.others.map(prevMemberRow).join('')}
-      ${prevTeamTotalRow(Roster.totalsOf(res.others), 'Total')}
-    </tbody>` : '';
-
-  const teamOpts = ['all', ...res.teams.map((t) => t.key), ...(res.others.length ? ['__others__'] : [])]
-    .map((k) => { const lbl = k === 'all' ? 'All teams' : k === '__others__' ? Roster.OTHERS_TEAM : (Roster.teamByKey(k) || {}).label || k; return `<option value="${esc(k)}">${esc(lbl)}</option>`; }).join('');
+  const teamOpts = ['all', ...res.teams.map((t) => t.key)]
+    .map((k) => { const lbl = k === 'all' ? 'All teams' : (Roster.teamByKey(k) || {}).label || k; return `<option value="${esc(k)}">${esc(lbl)}</option>`; }).join('');
 
   const head = '<thead><tr>' + PREV_COLS.map((c, i) => `<th${i === 0 ? ' class="pr-firstcol"' : ' class="num"'}>${esc(c)}</th>`).join('') + '</tr></thead>';
   const asOf = fmtDate(state.prev.asOf);
@@ -1841,10 +1834,10 @@ function renderPrev() {
         </div>
       </div>
       <div class="pr-legend">Utilisation vs ${Roster.CAP_DAY}h&nbsp;/&nbsp;${Roster.CAP_7}h&nbsp;/&nbsp;${Roster.CAP_30}h &nbsp;·&nbsp; <span class="dot u-hi"></span>≥90% <span class="dot u-mid"></span>60–89% <span class="dot u-lo"></span>&lt;60%</div>
-      <div class="table-wrap pr-wrap"><table class="data pr-table">${head}${res.teams.map(sectionFor).join('')}${otherSection}</table></div>
+      <div class="table-wrap pr-wrap"><table class="data pr-table">${head}${res.teams.map(sectionFor).join('')}</table></div>
     </div>`;
 
-  $('#prev-team').value = (res.teams.some((t) => t.key === state.prevFilter.team) || state.prevFilter.team === '__others__') ? state.prevFilter.team : 'all';
+  $('#prev-team').value = res.teams.some((t) => t.key === state.prevFilter.team) ? state.prevFilter.team : 'all';
   $('#prev-csv').addEventListener('click', () => exportPrev(res));
   $('#prev-reload').addEventListener('click', () => { const keep = state.prev.asOf; state.prev = null; loadPrevRecords(keep); });
   // As-of date: reload the window for the chosen date (entries are fetched
@@ -1901,7 +1894,6 @@ function exportPrev(res) {
     Roster.hrs(r.min30), Roster.utilPct(r.min30, Roster.CAP_30) + '%',
   ];
   res.teams.forEach((t) => t.members.forEach((r) => rows.push(line(t.label, r))));
-  res.others.forEach((r) => rows.push(line(Roster.OTHERS_TEAM, r)));
   downloadCsv(`previous-work-records-${Date.now()}.csv`, header, rows);
 }
 

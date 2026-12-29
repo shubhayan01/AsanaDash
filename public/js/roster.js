@@ -41,7 +41,6 @@
     { key: 'bd',         label: 'BD Team',             managerName: 'Princy Jain',      managerEmail: 'princy.jain@justwords.in' },
     { key: 'admin',      label: 'Admin Team',          managerName: 'Amlan Mukherjee',  managerEmail: 'amlan@justwords.in' },
   ];
-  const OTHERS_TEAM = '— Not in the team roster';
 
   // E-code · name · role · team · all known Asana emails · all known Asana gids.
   // `aliases` lists other spellings Asana has shown. `lead:true` marks the
@@ -57,7 +56,7 @@
     { ec: 'JW187', name: 'Shyla Sharma', role: 'Sr. Content Editor', team: 'content', emails: ['shyla.sharma@justwords.in'], gids: ['1208684228075370'] },
     { ec: 'JW195', name: 'Abhijeet Pratap', role: 'Content Associate', team: 'content', emails: ['omegamind01@gmail.com', 'abhijeet.pratap@justwords.in'], gids: ['1208735902972837'] },
     { ec: 'JW209', name: 'Ankita Joshi', role: 'Content Editor', team: 'content', emails: ['ankitaajoshi05@gmail.com'], gids: ['1208973297185286'], aliases: ['Ankita Awasthi'] },
-    { ec: 'JW211', name: 'Darshita Daga', role: 'Content Editor', team: 'content', emails: ['darshitadaga29@gmail.com', 'darshita.daga@justwords.in'], gids: ['1209908407501648'] },
+    { ec: 'JW211', name: 'Darshita Daga', role: 'Content Editor', team: 'content', emails: ['darshitadaga29@gmail.com', 'darshita.daga@justwords.in'], gids: ['1209908407501648', '1210066702213656'] },
     { ec: 'JW214', name: 'Suryansh Gupta', role: 'Content Specialist - BFSI', team: 'content', emails: ['suryanshgofficial@gmail.com', 'suryansh.gupta@justwords.in'], gids: ['1210122722538595', '1210193669380093'] },
     { ec: 'JW216', name: 'Abhinav Pandey', role: 'Project Coordinator - Content & Digital', team: 'content', emails: ['pandeyabhii320@gmail.com', 'abhinav.pandey@justwords.in'], gids: ['1210437047403013', '1210532541497738'] },
     { ec: 'JW222', name: 'Suhani Bishnoi', role: 'Content Editor', team: 'content', emails: ['suhanibishnoi03@gmail.com', 'suhani.bishnoi@justwords.in'], gids: ['1211298962424089', '1211313494065407'], aliases: ['Suhani Bushnoi'] },
@@ -142,8 +141,15 @@
     const idx = index();
     const gid = p.gid != null ? String(p.gid).trim() : '';
     if (gid && idx.byGid.has(gid)) return idx.byGid.get(gid);
+    // Match on the email field, OR on a name that is itself an email string —
+    // some Asana accounts show the email as the display name, and if the cache
+    // didn't capture the email field those would otherwise fall through.
     const email = p.email ? String(p.email).toLowerCase().trim() : '';
     if (email && idx.byEmail.has(email)) return idx.byEmail.get(email);
+    if (p.name && String(p.name).includes('@')) {
+      const en = String(p.name).toLowerCase().trim();
+      if (idx.byEmail.has(en)) return idx.byEmail.get(en);
+    }
     const n = normName(p.name);
     if (!n) return null;
     if (idx.exact.has(n)) return idx.exact.get(n);
@@ -193,15 +199,15 @@
     const getEntries = (gid) => (entriesByTask && (typeof entriesByTask.get === 'function' ? entriesByTask.get(gid) : entriesByTask[gid])) || [];
 
     const byEc = new Map();     // roster ec → stat
-    const others = new Map();   // unmatched person → stat (keyed by email|name)
     const drill = wantDrill ? new Map() : null;
     const dslot = (key) => { let d = drill.get(key); if (!d) { d = { assigned: [], overdue: [], prev: [], d7: [], d30: [] }; drill.set(key, d); } return d; };
+    // People who don't match the roster are IGNORED entirely — this view is the
+    // team roster only, with no "not in the team" catch-all bucket.
     const bump = (person, fn) => {
       const m = matchPerson(person);
-      if (m) { let r = byEc.get(m.ec); if (!r) { r = blankStat(m.name, m); r.key = 'ec:' + m.ec; byEc.set(m.ec, r); } fn(r); return; }
-      const nm = (person && person.name && String(person.name).trim()) || (person && person.email) || 'Unknown';
-      const k = (person && (person.gid || person.email || person.name)) ? String(person.gid || person.email || person.name) : 'Unknown';
-      let r = others.get(k); if (!r) { r = blankStat(nm, null); r.key = 'oth:' + k; others.set(k, r); } fn(r);
+      if (!m) return;
+      let r = byEc.get(m.ec); if (!r) { r = blankStat(m.name, m); r.key = 'ec:' + m.ec; byEc.set(m.ec, r); }
+      fn(r);
     };
 
     (tasks || []).forEach((t) => {
@@ -237,11 +243,7 @@
         .sort((x, y) => (y.member && y.member.lead ? 1 : 0) - (x.member && x.member.lead ? 1 : 0) || y.min30 - x.min30 || x.name.localeCompare(y.name));
       return { ...t, members, totals: totalsOf(members) };
     });
-    const otherRows = [...others.values()]
-      .filter((r) => r.totalTasks || r.overdue || r.min30 || r.min7 || r.prevMin)
-      .sort((a, b) => b.min30 - a.min30 || a.name.localeCompare(b.name));
-
-    const result = { asOfMs: todayMs, prevDay, teams, others: otherRows };
+    const result = { asOfMs: todayMs, prevDay, teams };
     if (wantDrill) result.drill = Object.fromEntries(drill);
     return result;
   }
@@ -258,7 +260,7 @@
   const teamByKey = (k) => TEAMS.find((t) => t.key === k) || null;
 
   return {
-    DAY, CAP_DAY, CAP_7, CAP_30, TEAMS, TEAM_ROSTER, OTHERS_TEAM,
+    DAY, CAP_DAY, CAP_7, CAP_30, TEAMS, TEAM_ROSTER,
     normName, matchPerson, previousWorkingDay, parseDate,
     computeRecords, totalsOf, hrs, utilPct, teamByKey,
   };

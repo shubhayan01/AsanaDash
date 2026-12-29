@@ -121,18 +121,14 @@ function createMailer(deps = {}) {
 
   /* ─── Build one manager's message ──────────────────────────── */
   // A regular manager gets ONLY their own team. Leadership (rollup) gets every
-  // team plus any unmatched "others".
+  // team. People not in the roster are not reported.
   function messageForTeam(team, records, dashboardUrl) {
     const asOf = dateLabel();
     if (team.rollup) {
       const bodyTeams = records.teams.map(teamTable).join('');
-      const others = records.others.length
-        ? `<h2 style="font-size:16px;margin:22px 0 8px">${esc(Roster.OTHERS_TEAM)}</h2>
-           <table cellspacing="0" cellpadding="0" style="width:100%;border-collapse:collapse;font-size:13px;border:1px solid #eee"><tbody>${records.others.map(memberRow).join('')}</tbody></table>`
-        : '';
       return {
         subject: `Company work records (all teams) — ${new Date().toLocaleDateString('en-IN')}`,
-        html: wrap('Company work records — all teams', 'Full roll-up across every team.', bodyTeams + others, asOf, dashboardUrl),
+        html: wrap('Company work records — all teams', 'Full roll-up across every team.', bodyTeams, asOf, dashboardUrl),
       };
     }
     const found = records.teams.find((t) => t.key === team.key);
