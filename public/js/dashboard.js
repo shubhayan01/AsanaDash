@@ -862,6 +862,7 @@ function cfDate(f) {
 }
 function contentFields(t, specs) {
   let writer = '', editor = '', writerWords = 0, editorWords = 0, otherWords = 0;
+  let writerGid = '', editorGid = '';
   let writerWordsAlt = 0, editorWordsAlt = 0;
   let writerSubmit = null, editorDone = null, actualSubmit = null;
   let wQ = null, wQL = '', eQ = null, eQL = '', gQ = null, gQL = '';
@@ -880,7 +881,8 @@ function contentFields(t, specs) {
     // Names — People fields only, ignoring factchecker/reviewer.
     if (isPeople && !FACTCHECK_RE.test(name)) {
       const nm = cfName(f);
-      if (nm) { if (isWriter) { if (!writer) writer = nm; } else if (isEditor) { if (!editor) editor = nm; } }
+      const pg = (f.people_value && f.people_value[0] && f.people_value[0].gid) ? String(f.people_value[0].gid) : '';
+      if (nm) { if (isWriter) { if (!writer) { writer = nm; writerGid = pg; } } else if (isEditor) { if (!editor) { editor = nm; editorGid = pg; } } }
     }
     // Word count — number fields whose name says "word count / words / wc".
     // Classified by the leading role word; the main field wins over an
@@ -919,7 +921,7 @@ function contentFields(t, specs) {
   // Editor rows fall back to the writer's submission date when the piece has no
   // separate actual-submission date recorded, so a date filter still catches them.
   return {
-    writer, editor,
+    writer, editor, writerGid, editorGid,
     writerWords, editorWords, words: editorWords || writerWords || otherWords,
     writerSubmit, editorSubmit: editorDone || actualSubmit || writerSubmit,
     writerQ: wQ != null ? wQ : gQ, writerQLbl: wQL || gQL,
@@ -985,22 +987,38 @@ function renderContent(panel) {
   const peopleSet = f.people && f.people.size ? f.people : null;
   const personFilter = f.person !== 'all' ? f.person : null;
   const teamFilter = f.team && f.team !== 'all' ? f.team : null;
-  const passPeople = (t) => {
-    const a = t.assignee;
-    if (peopleSet && (!a || !peopleSet.has(a.gid))) return false;
-    if (personFilter && (!a || a.gid !== personFilter)) return false;
-    if (teamFilter) { const m = a ? Roster.matchPerson({ gid: a.gid, name: a.name }) : null; if (!m || m.team !== teamFilter) return false; }
+  // CONTENT IS ATTRIBUTED BY ITS ROLE PEOPLE, NOT THE TASK ASSIGNEE.
+  // A piece an editor worked on is almost always ASSIGNED to the writer (or to
+  // nobody), so gating the task list by assignee silently dropped every editor's
+  // words whose writer wasn't also in the selected people/team — which is exactly
+  // why editors (and writers on someone else's task) came out badly under-counted.
+  // Instead we resolve the writer / editor person from the role custom field and
+  // apply the people / person / team filter to THAT person, per role.
+  const anyFilter = !!(peopleSet || personFilter || teamFilter);
+  // Pre-resolve the selected people/person to roster identities so a role person
+  // named differently (display name vs email, secondary gid) still matches.
+  const selPeople = peopleSet ? [...peopleSet].map((g) => Roster.matchPerson({ gid: g })).filter(Boolean) : null;
+  const selPerson = personFilter ? Roster.matchPerson({ gid: personFilter }) : null;
+  const sameP = (a, b) => !!(a && b && (a.ec ? a.ec === b.ec : a.name === b.name));
+  const rolePasses = (name, gid) => {
+    if (!anyFilter) return true;
+    const m = Roster.matchPerson({ gid: gid || undefined, name: name || undefined });
+    if (!m) return false; // can't attribute → excluded when a filter is active
+    if (personFilter && !sameP(m, selPerson)) return false;
+    if (peopleSet && !(selPeople && selPeople.some((p) => sameP(p, m)))) return false;
+    if (teamFilter && m.team !== teamFilter) return false;
     return true;
   };
   const wMap = new Map(), eMap = new Map();
   r.tasks.forEach((t) => {
-    if (!passPeople(t)) return;
     const c = contentFields(t, specs);
     const base = { task: t.name || '(untitled)', project: t._projectName || '' };
-    // Each role is filtered by ITS submission date against the selected period.
-    if ((c.writer || c.writerWords > 0 || c.writerQ != null || c.writerQLbl) && (!dateFilter || inBounds(c.writerSubmit, bounds)))
+    // Each role is filtered by ITS own person and ITS own work date.
+    if ((c.writer || c.writerWords > 0 || c.writerQ != null || c.writerQLbl)
+      && rolePasses(c.writer, c.writerGid) && (!dateFilter || inBounds(c.writerSubmit, bounds)))
       aggRole(wMap, c.writer, { ...base, words: c.writerWords, qNum: c.writerQ, qLbl: c.writerQLbl, submit: c.writerSubmit });
-    if ((c.editor || c.editorWords > 0 || c.editorQ != null || c.editorQLbl) && (!dateFilter || inBounds(c.editorSubmit, bounds)))
+    if ((c.editor || c.editorWords > 0 || c.editorQ != null || c.editorQLbl)
+      && rolePasses(c.editor, c.editorGid) && (!dateFilter || inBounds(c.editorSubmit, bounds)))
       aggRole(eMap, c.editor, { ...base, words: c.editorWords, qNum: c.editorQ, qLbl: c.editorQLbl, submit: c.editorSubmit });
   });
   const writers = [...wMap.values()], editors = [...eMap.values()];
