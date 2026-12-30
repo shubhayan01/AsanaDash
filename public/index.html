@@ -23,7 +23,7 @@
       </nav>
       <div class="sidebar-foot">
         <button id="theme-btn" class="ghost-btn"><span>◐ Theme</span></button>
-        <button id="accent-btn" class="ghost-btn"><input type="color" id="accent-picker" value="#6d5efc" /><span>Accent</span></button>
+        <button id="accent-btn" class="ghost-btn"><input type="color" id="accent-picker" value="#f2b705" /><span>Accent</span></button>
       </div>
     </aside>
 
@@ -65,7 +65,11 @@
             </div>
           </div>
           <div class="ctrl">
-            <label>4. Which date to use</label>
+            <label>4. Filter by team</label>
+            <select id="team-select" class="select"><option value="all">All teams</option></select>
+          </div>
+          <div class="ctrl">
+            <label>5. Which date to use</label>
             <select id="date-basis" class="select">
               <option value="tracked">Actual time tracked</option>
               <option value="created">When task was created</option>
@@ -74,7 +78,7 @@
             </select>
           </div>
           <div class="ctrl">
-            <label>5. Time period</label>
+            <label>6. Time period</label>
             <select id="date-range" class="select">
               <option value="all">All time</option>
               <option value="week">This week</option>

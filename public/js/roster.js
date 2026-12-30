@@ -35,7 +35,7 @@
   const TEAMS = [
     { key: 'leadership', label: 'Leadership',          managerName: 'Payel Mukherjee',  managerEmail: 'payel@justwords.in',          rollup: true },
     { key: 'content',    label: 'Content Team',        managerName: 'Nikita Gupta',     managerEmail: 'nikita.gupta@justwords.in' },
-    { key: 'digital',    label: 'Digital Team',        managerName: 'Saurav Jha',       managerEmail: 'saurav.jha@justwords.in' },
+    { key: 'digital',    label: 'WebDev / SEO / PM',    managerName: 'Saurav Jha',       managerEmail: 'saurav.jha@justwords.in' },
     { key: 'smm',        label: 'SMM Team',            managerName: 'Paarth Sharma',    managerEmail: 'parth.sharma@justwords.in' },
     { key: 'hr',         label: 'HR Team',             managerName: 'Rushika Papreja',  managerEmail: 'rushika.hr@justwords.in' },
     { key: 'bd',         label: 'BD Team',             managerName: 'Princy Jain',      managerEmail: 'princy.jain@justwords.in' },
@@ -184,7 +184,7 @@
   // Trim a task / time entry to just what the drill-down UI needs, so the
   // per-person task lists can travel from the server to the browser cheaply.
   function taskRow(t) { return { gid: t.gid, name: t.name, permalink_url: t.permalink_url, due_on: t.due_on, due_at: t.due_at, completed: !!t.completed, actual_time_minutes: t.actual_time_minutes || 0 }; }
-  function timeRow(t, mins) { return { gid: t.gid, name: t.name, permalink_url: t.permalink_url, minutes: mins }; }
+  function timeRow(t, mins) { return { gid: t.gid, name: t.name, permalink_url: t.permalink_url, project: t._projectName || '', minutes: mins }; }
 
   // opts.drill: also return per-person task lists for the drill-down, keyed by
   // the same key as each row (so the UI can look them up without re-fetching).

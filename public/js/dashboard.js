@@ -15,7 +15,7 @@ const state = {
   net: { tasks: 0, entries: 0 },
   report: null,     // { tasks, entries, method, projectGids, scopeLabel, precise, tookMs }
   runId: 0,         // increments per report run so a stale run can't overwrite a newer one
-  filters: { basis: 'tracked', range: 'all', from: null, to: null, metric: 'time', search: '', person: 'all', tab: 'summary', sort: { col: 'minutes', dir: 'desc' } },
+  filters: { basis: 'tracked', range: 'all', from: null, to: null, metric: 'time', search: '', person: 'all', team: 'all', tab: 'summary', sort: { col: 'minutes', dir: 'desc' } },
   selectedPortfolio: 'all', portfolios: [], portfolioItems: {}, projectIndex: new Map(),
   charts: {},
   snapshot: { ready: false }, // server-side pre-loaded data for the current workspace
@@ -24,8 +24,11 @@ const state = {
   prevFilter: { search: '', team: 'all' },       // search text + team dropdown for that tab
 };
 
-const settings = (() => { try { return { theme: 'dark', accent: '#6d5efc', fieldMap: {}, ...JSON.parse(localStorage.getItem('asanaDash.v4') || '{}') }; } catch { return { theme: 'dark', accent: '#6d5efc', fieldMap: {} }; } })();
+const ACCENT_GOLD = '#f2b705'; // premium "easy yellow" default accent
+const settings = (() => { try { return { theme: 'dark', accent: ACCENT_GOLD, fieldMap: {}, ...JSON.parse(localStorage.getItem('asanaDash.v4') || '{}') }; } catch { return { theme: 'dark', accent: ACCENT_GOLD, fieldMap: {} }; } })();
 if (!settings.fieldMap) settings.fieldMap = {};
+// Migrate anyone still on the old purple accent to the new yellow palette.
+if (settings.accent === '#6d5efc') settings.accent = ACCENT_GOLD;
 const saveSettings = () => localStorage.setItem('asanaDash.v4', JSON.stringify(settings));
 
 /* ─── Helpers ──────────────────────────────────────────────── */
@@ -144,6 +147,14 @@ async function loadCache(ws) {
   Object.entries(e).forEach(([k, v]) => { state.cache.taskEntries[k.slice(k.lastIndexOf(':') + 1)] = v; });
 }
 
+// Fill the Standard Report's "Filter by team" dropdown from the shared roster.
+function populateTeamFilter() {
+  const sel = $('#team-select'); if (!sel || !window.Roster) return;
+  sel.innerHTML = `<option value="all">All teams</option>` +
+    Roster.TEAMS.map((t) => `<option value="${esc(t.key)}">${esc(t.label)}</option>`).join('');
+  sel.value = state.filters.team || 'all';
+}
+
 /* ─── Boot ─────────────────────────────────────────────────── */
 async function boot() {
   applyTheme(); wireChrome();
@@ -158,6 +169,7 @@ async function boot() {
     const pill = $('#logout-btn'); if (pill && pill.parentNode) pill.parentNode.insertBefore(a, pill);
   }
   $('#gate').hidden = true; $('#app').hidden = false;
+  populateTeamFilter();
   if (!me.config.asana) { banner('Asana token not configured (.env → ASANA_TOKEN). Add it and restart.', 'error'); return; }
 
   await migrateCache();    // drop pre-2026 local cache once, so it repopulates floored
@@ -435,9 +447,11 @@ function applyFilters(entries, f = state.filters) {
   const bounds = rangeBounds(f.range, f.from, f.to);
   const dateFilter = !(bounds[0] === null && bounds[1] === null);
   const q = f.search.trim().toLowerCase();
+  const team = f.team && f.team !== 'all' ? f.team : null;
   return entries.filter((e) => {
     if (f.people && f.people.size && !f.people.has(e.userGid)) return false;
     if (f.person !== 'all' && e.userGid !== f.person) return false;
+    if (team) { const m = Roster.matchPerson({ gid: e.userGid, name: e.userName }); if (!m || m.team !== team) return false; }
     if (dateFilter && !inBounds(dateFor(e, f.basis), bounds)) return false;
     if (q && !((e.taskName || '').toLowerCase().includes(q) || (e.projectName || '').toLowerCase().includes(q) || (e.userName || '').toLowerCase().includes(q))) return false;
     return true;
@@ -536,6 +550,7 @@ function buildReportShell(container) {
   state.panel = null;   // fresh shell → all panels must re-render once
   const contentReady = scopeHasContent();
   if (f.tab === 'content' && !contentReady) f.tab = 'summary';
+  if (f.tab === 'sheet') f.tab = 'matrix'; // Table view folded into Summary report 2
   const methodBanner = r.method === 'assignee' ? `<div class="banner warn" style="margin:0 0 16px">Estimated: per-person time entries weren’t available, so each task’s Actual time is credited to its assignee.</div>` : r.method === 'none' ? `<div class="banner warn" style="margin:0 0 16px">No logged time in this scope — showing task counts (time totals are 0).</div>` : '';
   container.innerHTML = methodBanner +
     reportHead(r.scopeLabel, methodSub(r), methodTag(r.method)) +
@@ -546,14 +561,12 @@ function buildReportShell(container) {
          ${contentReady ? `<button data-tab="content" class="${f.tab === 'content' ? 'active' : ''}">✍️ Content</button>` : ''}
          <button data-tab="charts" class="${f.tab === 'charts' ? 'active' : ''}">📊 Summary report 1</button>
          <button data-tab="matrix" class="${f.tab === 'matrix' ? 'active' : ''}">🧑‍🤝‍🧑 Summary report 2</button>
-         <button data-tab="sheet" class="${f.tab === 'sheet' ? 'active' : ''}">🔢 Table view</button>
        </div>
      </div>
      <div id="panel-summary" data-panel></div>
      ${contentReady ? '<div id="panel-content" data-panel hidden></div>' : ''}
      <div id="panel-charts" data-panel hidden></div>
-     <div id="panel-matrix" data-panel hidden></div>
-     <div id="panel-sheet" data-panel hidden></div>`;
+     <div id="panel-matrix" data-panel hidden></div>`;
 
   $$('#tabs button').forEach((b) => b.addEventListener('click', () => { f.tab = b.dataset.tab; $$('#tabs button').forEach((x) => x.classList.toggle('active', x === b)); updatePanels(); }));
   updatePanels();
@@ -563,13 +576,14 @@ function syncQueryToFilters() {
   const f = state.filters;
   f.basis = $('#date-basis').value; f.range = $('#date-range').value;
   f.from = $('#range-from').value || null; f.to = $('#range-to').value || null;
+  const team = $('#team-select'); if (team) f.team = team.value;
 }
 
 // Signature of everything that affects a panel's CONTENT (not which tab is
 // shown). While this is unchanged, switching tabs is just show/hide — no
 // re-filtering, no re-aggregating, no chart rebuild — so toggling is instant.
 function panelSig(f) {
-  return [state.runId, state.report && state.report.method, f.basis, f.range, f.from, f.to, f.person, f.metric, [...(f.people || [])].sort().join('|')].join('~');
+  return [state.runId, state.report && state.report.method, f.basis, f.range, f.from, f.to, f.person, f.team, f.metric, [...(f.people || [])].sort().join('|')].join('~');
 }
 function updatePanels() {
   if (!state.report) return;
@@ -586,11 +600,11 @@ function updatePanels() {
   const P = state.panel;
 
   const contentPanel = $('#panel-content');
-  const tab = (f.tab === 'content' && !contentPanel) ? 'summary' : f.tab;
+  let tab = (f.tab === 'content' && !contentPanel) ? 'summary' : f.tab;
+  if (tab === 'sheet') tab = 'matrix'; // Table view folded into Summary report 2
   $('#panel-summary').hidden = tab !== 'summary';
   if (contentPanel) contentPanel.hidden = tab !== 'content';
   $('#panel-charts').hidden = tab !== 'charts';
-  $('#panel-sheet').hidden = tab !== 'sheet';
   $('#panel-matrix').hidden = tab !== 'matrix';
 
   // Render the visible panel at most once per signature; a repeat visit while
@@ -599,7 +613,6 @@ function updatePanels() {
   if (tab === 'summary') renderOverview($('#panel-summary'), P.entries);
   else if (tab === 'content') renderContent(contentPanel);
   else if (tab === 'charts') renderCharts($('#panel-charts'), P.entries);
-  else if (tab === 'sheet') renderSheet($('#panel-sheet'), P.entries);
   else if (tab === 'matrix') renderMatrix($('#panel-matrix'), P.entries, f.metric);
   else renderOverview($('#panel-summary'), P.entries);
   P.rendered.add(tab);
@@ -835,8 +848,22 @@ function cfName(f) {
 // and EDITOR names ONLY from Asana People fields, and skip factchecker/reviewer.
 const FACTCHECK_RE = /factcheck|review/i;
 const WC_RE = /word\s*count|\bwc\b|\bwords?\b/i;
+// A field whose word-count value is a secondary one (invoicing / revision top-up),
+// not the piece's main writer/editor word count.
+const WC_ALT_RE = /invoic|addition|revision/i;
+// Read a date custom field's value. Asana returns a date field's display_value
+// as a full ISO string (e.g. "2026-12-29T00:00:00.000Z"); date_value.date is
+// used when present. Either way we get a Date for the submission-date filter.
+function cfDate(f) {
+  if (!f) return null;
+  if (f.date_value && f.date_value.date) return parseDate(f.date_value.date);
+  if (f.display_value) { const d = new Date(f.display_value); if (!isNaN(d)) return d; }
+  return null;
+}
 function contentFields(t, specs) {
   let writer = '', editor = '', writerWords = 0, editorWords = 0, otherWords = 0;
+  let writerWordsAlt = 0, editorWordsAlt = 0;
+  let writerSubmit = null, editorDone = null, actualSubmit = null;
   let wQ = null, wQL = '', eQ = null, eQL = '', gQ = null, gQL = '';
   (t.custom_fields || []).forEach((f) => {
     if (!f || !f.gid) return;
@@ -844,16 +871,40 @@ function contentFields(t, specs) {
     const isPeople = f.type === 'people' || (f.people_value && f.people_value.length > 0);
     const num = cfVal(f);
     const isWriter = /\bwriter/i.test(name), isEditor = /\beditor/i.test(name);
+    // The role a field belongs to is the role word that appears FIRST in its
+    // name — so "Writer's word count(Number field-Editor for data entry)" is a
+    // WRITER field (the "Editor" is just an annotation of who enters it), not an
+    // editor field. This is what made writer/editor word counts come out wrong.
+    const wi = name.search(/writer/i), ei = name.search(/editor/i);
+    const role = (wi >= 0 && (ei < 0 || wi < ei)) ? 'writer' : (ei >= 0 ? 'editor' : null);
     // Names — People fields only, ignoring factchecker/reviewer.
     if (isPeople && !FACTCHECK_RE.test(name)) {
       const nm = cfName(f);
       if (nm) { if (isWriter) { if (!writer) writer = nm; } else if (isEditor) { if (!editor) editor = nm; } }
     }
     // Word count — number fields whose name says "word count / words / wc".
+    // Classified by the leading role word; the main field wins over an
+    // invoicing / revision top-up field of the same role.
     if (num != null && WC_RE.test(name)) {
-      if (isEditor) editorWords = editorWords || num;
-      else if (isWriter) writerWords = writerWords || num;
+      const alt = WC_ALT_RE.test(name);
+      if (role === 'writer') { if (alt) writerWordsAlt = writerWordsAlt || num; else writerWords = writerWords || num; }
+      else if (role === 'editor') { if (alt) editorWordsAlt = editorWordsAlt || num; else editorWords = editorWords || num; }
       else otherWords = otherWords || num;
+    }
+    // Work dates — these drive the content date filter so each person's words
+    // land on the day they actually did the work:
+    //   • writer → "Writer Submission Date" (when the writer handed it over)
+    //   • editor → "Date of Editing Completion" (when editing was finished);
+    //     the final "Date of Actual Submission" is a fallback only, since a
+    //     piece edited today may be client-submitted later or not yet at all —
+    //     keying editors off actual-submission badly under-counts their output.
+    if (f.type === 'date') {
+      const dv = cfDate(f);
+      if (dv) {
+        if (/writer/i.test(name) && /submiss/i.test(name)) { if (!writerSubmit) writerSubmit = dv; }
+        else if (/edit/i.test(name) && /complet/i.test(name)) { if (!editorDone) editorDone = dv; }
+        else if (/actual/i.test(name) && /submiss/i.test(name)) { if (!actualSubmit) actualSubmit = dv; }
+      }
     }
     // Quality — split writer-rating vs editor-rating vs a generic quality field.
     if (classifyField(f, specs) === 'quality') {
@@ -863,9 +914,14 @@ function contentFields(t, specs) {
       else { if (num != null && gQ == null) gQ = num; else if (!gQL && isTextLbl) gQL = lbl; }
     }
   });
+  writerWords = writerWords || writerWordsAlt;
+  editorWords = editorWords || editorWordsAlt;
+  // Editor rows fall back to the writer's submission date when the piece has no
+  // separate actual-submission date recorded, so a date filter still catches them.
   return {
     writer, editor,
     writerWords, editorWords, words: editorWords || writerWords || otherWords,
+    writerSubmit, editorSubmit: editorDone || actualSubmit || writerSubmit,
     writerQ: wQ != null ? wQ : gQ, writerQLbl: wQL || gQL,
     editorQ: eQ != null ? eQ : gQ, editorQLbl: eQL || gQL,
   };
@@ -922,27 +978,42 @@ function aggRole(map, name, row) {
   r.tasks.push(row);
 }
 function renderContent(panel) {
-  const { tasks, timeFn, showTime } = buildTaskScope();
-  const specs = resolveFieldSpecs(state.report.tasks);
+  const r = state.report, f = state.filters;
+  const specs = resolveFieldSpecs(r.tasks);
+  const bounds = rangeBounds(f.range, f.from, f.to);
+  const dateFilter = !(bounds[0] === null && bounds[1] === null);
+  const peopleSet = f.people && f.people.size ? f.people : null;
+  const personFilter = f.person !== 'all' ? f.person : null;
+  const teamFilter = f.team && f.team !== 'all' ? f.team : null;
+  const passPeople = (t) => {
+    const a = t.assignee;
+    if (peopleSet && (!a || !peopleSet.has(a.gid))) return false;
+    if (personFilter && (!a || a.gid !== personFilter)) return false;
+    if (teamFilter) { const m = a ? Roster.matchPerson({ gid: a.gid, name: a.name }) : null; if (!m || m.team !== teamFilter) return false; }
+    return true;
+  };
   const wMap = new Map(), eMap = new Map();
-  tasks.forEach((t) => {
+  r.tasks.forEach((t) => {
+    if (!passPeople(t)) return;
     const c = contentFields(t, specs);
-    const base = { task: t.name || '(untitled)', project: t._projectName || '', minutes: timeFn(t) };
-    if (c.writer || c.writerWords > 0 || c.writerQ != null || c.writerQLbl)
-      aggRole(wMap, c.writer, { ...base, words: c.writerWords, qNum: c.writerQ, qLbl: c.writerQLbl });
-    if (c.editor || c.editorWords > 0 || c.editorQ != null || c.editorQLbl)
-      aggRole(eMap, c.editor, { ...base, words: c.editorWords, qNum: c.editorQ, qLbl: c.editorQLbl });
+    const base = { task: t.name || '(untitled)', project: t._projectName || '' };
+    // Each role is filtered by ITS submission date against the selected period.
+    if ((c.writer || c.writerWords > 0 || c.writerQ != null || c.writerQLbl) && (!dateFilter || inBounds(c.writerSubmit, bounds)))
+      aggRole(wMap, c.writer, { ...base, words: c.writerWords, qNum: c.writerQ, qLbl: c.writerQLbl, submit: c.writerSubmit });
+    if ((c.editor || c.editorWords > 0 || c.editorQ != null || c.editorQLbl) && (!dateFilter || inBounds(c.editorSubmit, bounds)))
+      aggRole(eMap, c.editor, { ...base, words: c.editorWords, qNum: c.editorQ, qLbl: c.editorQLbl, submit: c.editorSubmit });
   });
   const writers = [...wMap.values()], editors = [...eMap.values()];
 
   panel.innerHTML =
-    roleAgg('writer', 'Writer', writers, showTime) +
-    roleAgg('editor', 'Editor', editors, showTime);
-  $('#writer-csv').addEventListener('click', () => exportRoleAgg(writers, 'Writer', showTime));
-  $('#editor-csv').addEventListener('click', () => exportRoleAgg(editors, 'Editor', showTime));
+    `<div class="hint">Word count from the writer / editor custom fields · counted on the <b>work date</b> (writer → submission date, editor → editing-completion date)${dateFilter ? ' within the selected time period' : ', all dates'}.</div>` +
+    roleAgg('writer', 'Writer', writers) +
+    roleAgg('editor', 'Editor', editors);
+  $('#writer-csv').addEventListener('click', () => exportRoleAgg(writers, 'Writer'));
+  $('#editor-csv').addEventListener('click', () => exportRoleAgg(editors, 'Editor'));
   // Click a person to reveal their per-task detail (built once, on first open).
-  wireDrill($('#role-writer'), (key) => roleTaskTable(writers.find((r) => r.name === key), showTime));
-  wireDrill($('#role-editor'), (key) => roleTaskTable(editors.find((r) => r.name === key), showTime));
+  wireDrill($('#role-writer'), (key) => roleTaskTable(writers.find((r) => r.name === key)));
+  wireDrill($('#role-editor'), (key) => roleTaskTable(editors.find((r) => r.name === key)));
   // Each card's search filters only its own rows.
   panel.querySelectorAll('.ov-search').forEach((inp) => inp.addEventListener('input', () => {
     const card = inp.closest('.card'), q = inp.value.trim().toLowerCase();
@@ -950,51 +1021,42 @@ function renderContent(panel) {
   }));
 }
 // One role card (Writer / Editor): a clickable accordion of people, each header
-// showing the three fields — Name · Word count · Actual time.
-function roleAgg(role, roleLabel, rows, showTime) {
-  rows.sort((a, b) => b.words - a.words || b.minutes - a.minutes);
+// showing Name · Word count (time removed).
+function roleAgg(role, roleLabel, rows) {
+  rows.sort((a, b) => b.words - a.words);
   const totalWords = rows.reduce((s, r) => s + (r.words || 0), 0);
-  const totalMin = rows.reduce((s, r) => s + (r.minutes || 0), 0);
   const hero = `<b>${rows.length}</b> ${roleLabel.toLowerCase()}${rows.length !== 1 ? 's' : ''}` +
-    (totalWords > 0 ? ` · <b>${totalWords.toLocaleString()}</b> words` : '') +
-    (showTime ? ` · <b>${fmtDuration(totalMin)}</b>` : '') + '.';
+    (totalWords > 0 ? ` · <b>${totalWords.toLocaleString()}</b> words` : '') + '.';
   const icon = role === 'writer' ? '✍️' : '📝';
   const list = rows.length ? `<div class="drill">${rows.map((r) => {
-    const meta = `<span class="rm-wc">${(r.words || 0).toLocaleString()} words</span>` + (showTime ? `<span class="rm-time">${fmtDuration(r.minutes)}</span>` : '');
+    const meta = `<span class="rm-wc">${(r.words || 0).toLocaleString()} words</span>`;
     return `<div class="detail-row" data-key="${esc(r.name)}"><div class="detail-head"><span class="mini-avatar">${esc(initials(r.name))}</span><span class="detail-name">${esc(r.name)}</span><span class="detail-meta role-meta">${meta}</span><span class="chev">▾</span></div><div class="detail-body"></div></div>`;
   }).join('')}</div>` : '<p class="empty">No ' + roleLabel.toLowerCase() + ' data in this selection.</p>';
   return `<div class="card" id="role-${role}" style="margin-bottom:22px">
      <div class="ov-head"><h3>${icon} ${esc(roleLabel)} <span class="muted" style="font-weight:400">· ${hero}</span></h3>
        <div class="ov-tools"><input class="input ov-search" placeholder="🔍 Find…"><button class="export-btn" id="${role}-csv">⬇ Excel/CSV</button></div></div>
-     <div class="role-cols muted"><span>Name</span><span class="rm-wc">Word count</span>${showTime ? '<span class="rm-time">Actual time</span>' : ''}</div>
+     <div class="role-cols muted"><span>Name</span><span class="rm-wc">Word count</span></div>
      ${list}
    </div>`;
 }
 // The per-task detail shown when a writer/editor row is expanded.
-function roleTaskTable(r, showTime) {
+function roleTaskTable(r) {
   if (!r || !r.tasks.length) return '<div class="muted">No tasks.</div>';
-  const rows = r.tasks.slice().sort((a, b) => (b.words || 0) - (a.words || 0) || (b.minutes || 0) - (a.minutes || 0));
+  const rows = r.tasks.slice().sort((a, b) => (b.words || 0) - (a.words || 0));
   const showQ = rows.some((x) => x.qNum != null || x.qLbl);
-  const th = `<th>Task</th><th>Project</th><th class="num">Word count</th>${showTime ? '<th class="num">Actual time</th>' : ''}${showQ ? '<th class="num">Quality</th>' : ''}`;
+  const th = `<th>Task</th><th>Project</th><th>Work date</th><th class="num">Word count</th>${showQ ? '<th class="num">Quality</th>' : ''}`;
   const body = rows.map((x) => `<tr>
       <td class="wrap">${esc(x.task)}</td>
       <td>${esc(x.project) || '—'}</td>
+      <td>${x.submit ? fmtDate(x.submit) : '—'}</td>
       <td class="num">${x.words ? Math.round(x.words).toLocaleString() : '—'}</td>
-      ${showTime ? `<td class="num">${x.minutes ? fmtDuration(x.minutes) : '—'}</td>` : ''}
       ${showQ ? `<td class="num">${contentQualityCell(x)}</td>` : ''}
     </tr>`).join('');
   return `<div class="table-wrap card-scroll" style="margin-top:6px"><table class="data"><thead><tr>${th}</tr></thead><tbody>${body}</tbody></table></div>`;
 }
-function exportRoleAgg(rows, roleLabel, showTime) {
-  const header = [roleLabel, 'Word count'];
-  if (showTime) header.push('Actual time (minutes)', 'Actual time');
-  header.push('Tasks');
-  downloadCsv(`asana-${roleLabel.toLowerCase()}-summary-${Date.now()}.csv`, header, rows.map((r) => {
-    const row = [r.name, Math.round(r.words) || 0];
-    if (showTime) row.push(Math.round(r.minutes) || 0, fmtDuration(r.minutes));
-    row.push(r.tasks.length);
-    return row;
-  }));
+function exportRoleAgg(rows, roleLabel) {
+  const header = [roleLabel, 'Word count', 'Tasks'];
+  downloadCsv(`asana-${roleLabel.toLowerCase()}-summary-${Date.now()}.csv`, header, rows.map((r) => [r.name, Math.round(r.words) || 0, r.tasks.length]));
 }
 
 /* ─── (legacy drill-down helpers, kept for reference) ──────── */
@@ -1149,16 +1211,46 @@ function renderSheet(panel, entries) {
     if (c.type === 'date') return `<td>${e[c.key] ? fmtDate(e[c.key]) : '—'}</td>`;
     return `<td>${esc(e[c.key] || '—')}</td>`;
   };
-  const bodyRows = rows.slice(0, cap).map((e) => '<tr>' + SHEET_COLS.map((c) => cell(e, c)).join('') + '</tr>').join('');
+  const bodyRows = rows.slice(0, cap).map((e) => `<tr class="sheet-row" data-task="${esc(e.taskGid)}">` + SHEET_COLS.map((c) => cell(e, c)).join('') + '</tr>').join('');
   panel.innerHTML = `<div class="sheet-wrap"><table class="sheet"><thead>${head}</thead><tbody>${bodyRows || `<tr><td colspan="${SHEET_COLS.length}" class="empty">No rows.</td></tr>`}</tbody></table></div>
-    <div class="sheet-foot"><span>${rows.length} row${rows.length !== 1 ? 's' : ''}${rows.length > cap ? ` (showing first ${cap})` : ''}</span><button class="export-btn" id="sheet-csv">⬇ Export all as CSV</button></div>`;
-  $$('#panel-sheet thead th').forEach((th) => th.addEventListener('click', () => { const c = th.dataset.col; if (s.col === c) s.dir = s.dir === 'desc' ? 'asc' : 'desc'; else { s.col = c; s.dir = SHEET_COLS.find((x) => x.key === c).type === 'str' ? 'asc' : 'desc'; } renderSheet(panel, entries); }));
-  $('#sheet-csv').addEventListener('click', () => exportRowsCsv(rows));
+    <div class="sheet-foot"><span>${rows.length} row${rows.length !== 1 ? 's' : ''}${rows.length > cap ? ` (showing first ${cap})` : ''}</span><button class="export-btn sheet-csv">⬇ Export all as CSV</button></div>`;
+  panel.querySelectorAll('thead th').forEach((th) => th.addEventListener('click', () => { const c = th.dataset.col; if (s.col === c) s.dir = s.dir === 'desc' ? 'asc' : 'desc'; else { s.col = c; s.dir = SHEET_COLS.find((x) => x.key === c).type === 'str' ? 'asc' : 'desc'; } renderSheet(panel, entries); }));
+  panel.querySelector('.sheet-csv').addEventListener('click', () => exportRowsCsv(rows));
+  // Click a row → the task's per-person time breakdown.
+  panel.querySelectorAll('tr.sheet-row').forEach((tr) => tr.addEventListener('click', () => openTaskDrill(tr.dataset.task, entries)));
+}
+
+// Overlay showing one task's logged time, broken down by who logged it.
+function openTaskDrill(taskGid, entries) {
+  const rows = (entries || []).filter((e) => e.taskGid === taskGid);
+  if (!rows.length) return;
+  const name = rows[0].taskName, project = rows[0].projectName;
+  const byPerson = aggBy(rows, (e) => e.userGid, (e) => e.userName).sort((a, b) => b.minutes - a.minutes);
+  const total = rows.reduce((s, e) => s + e.minutes, 0);
+  const noTime = state.report && state.report.method === 'none';
+  closePrevDrill();
+  const overlay = document.createElement('div');
+  overlay.className = 'drill-overlay'; overlay.id = 'drill-overlay';
+  const body = byPerson.length
+    ? `<table class="data drill-table"><thead><tr><th>Person</th><th class="num">${noTime ? 'Entries' : 'Actual time'}</th></tr></thead>
+        <tbody>${byPerson.map((p) => `<tr><td><span class="mini-avatar">${esc(initials(p.name))}</span>${esc(p.name)}</td><td class="num">${noTime ? p.count : fmtDuration(p.minutes)}</td></tr>`).join('')}</tbody></table>`
+    : '<p class="empty">No time logged on this task.</p>';
+  overlay.innerHTML = `<aside class="drill-drawer" role="dialog" aria-modal="true" aria-label="Task details">
+      <div class="drill-head"><div class="drill-head-text"><div class="drill-person">${esc(name || '(untitled task)')}</div>
+        <div class="drill-col">${esc(project || '')}${noTime ? '' : ` <span class="drill-count">· ${fmtDuration(total)}</span>`}</div></div>
+        <button class="drill-close" aria-label="Close" title="Close">✕</button></div>
+      <div class="drill-body">${body}</div></aside>`;
+  document.body.appendChild(overlay);
+  requestAnimationFrame(() => overlay.classList.add('open'));
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) closePrevDrill(); });
+  overlay.querySelector('.drill-close').addEventListener('click', closePrevDrill);
 }
 
 /* ─── Matrix panel ─────────────────────────────────────────── */
 function renderMatrix(panel, entries, metric) {
-  panel.innerHTML = `<div class="card"><h3>Actual time by assignee × project</h3><p class="muted" style="margin:-8px 0 14px">Rows = assignees, columns = projects. Darker = more.</p>${matrixTable(entries, metric)}</div>`;
+  panel.innerHTML = `<div class="card"><h3>Actual time by person × project</h3><p class="muted" style="margin:-8px 0 14px">Rows = people, columns = projects. Darker = more. Time credited to who logged it.</p>${matrixTable(entries, metric)}</div>
+    <div class="card" id="matrix-sheet" style="margin-top:18px"><div class="ov-head"><h3>🔢 Table view <span class="muted">· every logged entry · click a row for the task breakdown</span></h3></div><div id="matrix-sheet-body"></div></div>`;
+  renderSheet($('#matrix-sheet-body'), entries);
 }
 function matrixTable(entries, metric) {
   const people = aggBy(entries, (e) => e.userGid, (e) => e.userName).sort((a, b) => b.minutes - a.minutes).slice(0, 25);
@@ -1336,12 +1428,12 @@ function prevDrillTable(bucket, list) {
   }
   if (meta.kind === 'time') {
     const m = new Map();
-    list.forEach((row) => { let x = m.get(row.gid); if (!x) { x = { name: row.name, url: row.permalink_url, minutes: 0 }; m.set(row.gid, x); } x.minutes += row.minutes; });
+    list.forEach((row) => { let x = m.get(row.gid); if (!x) { x = { name: row.name, url: row.permalink_url, project: row.project || '', minutes: 0 }; m.set(row.gid, x); } x.minutes += row.minutes; });
     const rows = [...m.values()].sort((a, b) => b.minutes - a.minutes);
     const total = rows.reduce((s, x) => s + x.minutes, 0);
-    return `<table class="data drill-table"><thead><tr><th>Task</th><th class="num">Time logged</th></tr></thead>
-      <tbody>${rows.map((x) => `<tr><td class="wrap">${taskCellLink(x.name, x.url)}</td><td class="num">${fmtDuration(x.minutes)}</td></tr>`).join('')}</tbody>
-      <tfoot><tr><td>${rows.length} task${rows.length !== 1 ? 's' : ''}</td><td class="num">${fmtDuration(total)}</td></tr></tfoot></table>`;
+    return `<table class="data drill-table"><thead><tr><th>Task</th><th>Project</th><th class="num">Time logged</th></tr></thead>
+      <tbody>${rows.map((x) => `<tr><td class="wrap">${taskCellLink(x.name, x.url)}</td><td>${esc(x.project) || '—'}</td><td class="num">${fmtDuration(x.minutes)}</td></tr>`).join('')}</tbody>
+      <tfoot><tr><td colspan="2">${rows.length} task${rows.length !== 1 ? 's' : ''}</td><td class="num">${fmtDuration(total)}</td></tr></tfoot></table>`;
   }
   const today = new Date(state.prev ? state.prev.asOf : +startOfToday());
   const rows = list.slice().sort((a, b) => {
@@ -1429,6 +1521,13 @@ function renderPrev() {
   const asOfInputVal = toDateInput(state.prev.asOf);
   const todayInputVal = toDateInput(+startOfToday());
 
+  // Preserve scroll across re-renders. The warming-cache poller re-renders this
+  // table every few seconds; without this the page (and the table's own
+  // horizontal scroll) jumped back to the top each time.
+  const _scrollY = window.scrollY;
+  const _oldWrap = body.querySelector('.pr-wrap');
+  const _wrapScroll = _oldWrap ? { top: _oldWrap.scrollTop, left: _oldWrap.scrollLeft } : null;
+
   body.innerHTML = `
     <div class="card pr-card">
       <div class="ov-head pr-head">
@@ -1473,6 +1572,12 @@ function renderPrev() {
   $('#prev-search').addEventListener('input', debounce((e) => { state.prevFilter.search = e.target.value; applyPrevFilter(); }, 120));
   $('#prev-team').addEventListener('change', (e) => { state.prevFilter.team = e.target.value; applyPrevFilter(); });
   applyPrevFilter();
+
+  // Restore the scroll positions captured before the rebuild (done last, after
+  // row filtering, so the heights are final).
+  const newWrap = body.querySelector('.pr-wrap');
+  if (newWrap && _wrapScroll) { newWrap.scrollTop = _wrapScroll.top; newWrap.scrollLeft = _wrapScroll.left; }
+  if (_scrollY) window.scrollTo(0, _scrollY);
 }
 
 // Live hide/show rows & whole teams by the search text + team dropdown.
@@ -1742,6 +1847,7 @@ function wireChrome() {
   $('#date-range').addEventListener('change', (e) => { $('#custom-range').hidden = e.target.value !== 'custom'; if (state.report && e.target.value !== 'custom') updatePanels(); });
   $('#range-from').addEventListener('change', () => { if (state.report) updatePanels(); });
   $('#range-to').addEventListener('change', () => { if (state.report) updatePanels(); });
+  const teamSel = $('#team-select'); if (teamSel) teamSel.addEventListener('change', () => { if (state.report) updatePanels(); });
 }
 
 boot();
