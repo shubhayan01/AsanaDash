@@ -410,16 +410,35 @@ async function fetchScope(projectGids, precise, onProgress, onPartial) {
     if (used && entries.length) method = 'entries';
   }
   if (!method) { const est = estimate(); method = est.method; entries = est.entries; }
+
+  // Everyone with tasks in scope should appear — not only the people who logged
+  // tracked time. Add a 0-minute "presence" entry for each task's assignee, so
+  // assignees with no logged time still show up (and the Team filter can reach
+  // the whole team, not just the few who tracked time). Tracked minutes stay
+  // credited to whoever logged them; a presence row is skipped when that person
+  // already has a real entry on the task, so there is exactly one row per
+  // (task, person) and the time totals don't move.
+  const have = new Set(entries.map((e) => e.taskGid + '|' + e.userGid));
+  (tasks || []).forEach((t) => {
+    const a = t.assignee; if (!a || !(a.gid || a.name)) return;
+    const uid = a.gid || ('name:' + (a.name || 'Unassigned'));
+    if (have.has(t.gid + '|' + uid)) return;
+    have.add(t.gid + '|' + uid);
+    entries.push(mkEntry(t, a.gid, a.name || 'Unassigned', 0, null, true));
+  });
   return { tasks, entries, method, timed: timed.length };
 }
 
-function mkEntry(t, userGid, userName, minutes, enteredOn) {
+function mkEntry(t, userGid, userName, minutes, enteredOn, presence) {
   const today = startOfToday(); const due = parseDate(t.due_at || t.due_on);
   return {
     taskGid: t.gid, taskName: t.name, permalink: t.permalink_url,
     projectGid: t._projectGid, projectName: t._projectName, section: t._section,
     userGid: userGid || ('name:' + userName), userName,
-    minutes, enteredOn: enteredOn ? parseDate(enteredOn) : (t.created_at ? parseDate(t.created_at) : null),
+    // A presence row carries no tracked time and no tracked-date, so a
+    // "tracked time" date range narrows to people who actually logged time.
+    minutes, enteredOn: presence ? null : (enteredOn ? parseDate(enteredOn) : (t.created_at ? parseDate(t.created_at) : null)),
+    presence: !!presence,
     taskCreated: parseDate(t.created_at), taskCompleted: parseDate(t.completed_at),
     completed: !!t.completed, overdue: !t.completed && due && due < today, due,
   };
@@ -621,9 +640,11 @@ function updatePanels() {
 function updateKpis(entries) {
   const noTime = state.report.method === 'none';
   const totalMin = entries.reduce((s, e) => s + e.minutes, 0);
-  const people = new Set(entries.filter((e) => e.minutes > 0 || noTime).map((e) => e.userGid)).size;
+  // Count everyone / every task in scope (incl. people assigned work but with no
+  // logged time), so the headline numbers match the By-person / By-project lists.
+  const people = new Set(entries.map((e) => e.userGid)).size;
   const projects = new Set(entries.map((e) => e.projectGid)).size;
-  const tasksWorked = new Set(entries.filter((e) => e.minutes > 0 || noTime).map((e) => e.taskGid)).size;
+  const tasksWorked = new Set(entries.map((e) => e.taskGid)).size;
   $('#kpi-row').innerHTML =
     kpiCard(noTime ? '—' : fmtDuration(totalMin), 'Actual time', 'accent', 'sum-people') +
     kpiCard(people, people === 1 ? 'Person' : 'People', '', 'sum-people') +
@@ -1140,8 +1161,8 @@ function taskAggLines(tasks, noTime) {
 /* ─── Charts panel ─────────────────────────────────────────── */
 function renderCharts(panel, entries) {
   const f = state.filters, metric = f.metric;
-  const people = aggBy(entries.filter((e) => e.minutes > 0 || state.report.method === 'none'), (e) => e.userGid, (e) => e.userName).sort((a, b) => metricVal(b, metric) - metricVal(a, metric));
-  const projects = aggBy(entries.filter((e) => e.minutes > 0 || state.report.method === 'none'), (e) => e.projectGid, (e) => e.projectName).sort((a, b) => metricVal(b, metric) - metricVal(a, metric));
+  const people = aggBy(entries, (e) => e.userGid, (e) => e.userName).sort((a, b) => metricVal(b, metric) - metricVal(a, metric));
+  const projects = aggBy(entries, (e) => e.projectGid, (e) => e.projectName).sort((a, b) => metricVal(b, metric) - metricVal(a, metric));
   const pMax = people[0] ? metricVal(people[0], metric) : 1;
 
   panel.innerHTML = `<div class="chart-grid">
@@ -1268,7 +1289,10 @@ function openTaskDrill(taskGid, entries) {
 function renderMatrix(panel, entries, metric) {
   panel.innerHTML = `<div class="card"><h3>Actual time by person × project</h3><p class="muted" style="margin:-8px 0 14px">Rows = people, columns = projects. Darker = more. Time credited to who logged it.</p>${matrixTable(entries, metric)}</div>
     <div class="card" id="matrix-sheet" style="margin-top:18px"><div class="ov-head"><h3>🔢 Table view <span class="muted">· every logged entry · click a row for the task breakdown</span></h3></div><div id="matrix-sheet-body"></div></div>`;
-  renderSheet($('#matrix-sheet-body'), entries);
+  // The grid above shows every assigned person; this table lists the actual
+  // logged entries, so drop the 0-time presence rows (they'd just be noise) —
+  // except under 'none', where there is no logged time and they're all we have.
+  renderSheet($('#matrix-sheet-body'), entries.filter((e) => !e.presence));
 }
 function matrixTable(entries, metric) {
   const people = aggBy(entries, (e) => e.userGid, (e) => e.userName).sort((a, b) => b.minutes - a.minutes).slice(0, 25);
