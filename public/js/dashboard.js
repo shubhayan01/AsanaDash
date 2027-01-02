@@ -1483,13 +1483,13 @@ function prevDrillTable(bucket, list) {
     return (da ? +da : Infinity) - (db ? +db : Infinity);
   });
   const overdueCol = meta.overdue;
-  const th = `<th>Task</th><th>Due date</th>${overdueCol ? '<th class="num">Days overdue</th>' : '<th>Status</th>'}<th class="num">Actual time</th>`;
+  const th = `<th>Task</th><th>Project</th><th>Due date</th>${overdueCol ? '<th class="num">Days overdue</th>' : '<th>Status</th>'}<th class="num">Actual time</th>`;
   const bodyRows = rows.map((t) => {
     const due = parseDate(t.due_at || t.due_on);
     const dcell = overdueCol
       ? `<td class="num"><span style="color:var(--danger);font-weight:700">${due ? Math.max(0, Math.floor((+today - +due) / DAY)) : '—'}</span></td>`
       : `<td>${statusWord({ completed: t.completed, overdue: !t.completed && due && due < today })}</td>`;
-    return `<tr><td class="wrap">${taskCellLink(t.name, t.permalink_url)}</td><td>${due ? fmtDate(due) : '—'}</td>${dcell}<td class="num">${t.actual_time_minutes ? fmtDuration(t.actual_time_minutes) : '—'}</td></tr>`;
+    return `<tr><td class="wrap">${taskCellLink(t.name, t.permalink_url)}</td><td>${esc(t.project) || '—'}</td><td>${due ? fmtDate(due) : '—'}</td>${dcell}<td class="num">${t.actual_time_minutes ? fmtDuration(t.actual_time_minutes) : '—'}</td></tr>`;
   }).join('');
   return `<table class="data drill-table"><thead><tr>${th}</tr></thead><tbody>${bodyRows}</tbody></table>`;
 }

@@ -183,7 +183,7 @@
   }
   // Trim a task / time entry to just what the drill-down UI needs, so the
   // per-person task lists can travel from the server to the browser cheaply.
-  function taskRow(t) { return { gid: t.gid, name: t.name, permalink_url: t.permalink_url, due_on: t.due_on, due_at: t.due_at, completed: !!t.completed, actual_time_minutes: t.actual_time_minutes || 0 }; }
+  function taskRow(t) { return { gid: t.gid, name: t.name, permalink_url: t.permalink_url, project: t._projectName || '', due_on: t.due_on, due_at: t.due_at, completed: !!t.completed, actual_time_minutes: t.actual_time_minutes || 0 }; }
   function timeRow(t, mins) { return { gid: t.gid, name: t.name, permalink_url: t.permalink_url, project: t._projectName || '', minutes: mins }; }
 
   // opts.drill: also return per-person task lists for the drill-down, keyed by
